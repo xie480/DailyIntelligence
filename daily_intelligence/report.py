@@ -547,7 +547,7 @@ class DailyReportRenderer:
                 lines.extend(
                     [
                         (
-                            "采集失败，无法确认今日更新。"
+                            "暂未核实。采集失败，无法确认今日更新。"
                             if (
                                 platform,
                                 content_type,
@@ -581,8 +581,10 @@ class DailyReportRenderer:
                 lines.append(
                     "- "
                     f"{failure.get('platform') or 'unknown'} "
-                    f"{failure.get('content_type') or 'source'}："
-                    f"{failure.get('error') or '采集失败'}"
+                    f"{failure.get('content_type') or 'source'} "
+                    f"{failure.get('account_key') or ''}：暂未核实。"
+                    f"{failure.get('error') or '采集失败'}。"
+                    f"上次成功时间 {failure.get('last_success_end') or '暂无记录'}。"
                 )
             lines.append("")
         elif status.get("status") == "not_configured":

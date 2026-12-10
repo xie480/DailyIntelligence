@@ -14,7 +14,7 @@ from .deduplication import content_fingerprint, normalize_url
 from .models import CreatorAccount, CreatorUpdate, Item
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class Database:
@@ -54,6 +54,7 @@ class Database:
             current_version = int(current_row["version"] or 0)
             self._apply_v1()
             self._apply_v2()
+            self._apply_v3()
             if current_version < SCHEMA_VERSION:
                 self.connection.execute(
                     """
@@ -245,6 +246,71 @@ class Database:
                 ON creator_source_runs(status, finished_at);
             """,
         )
+
+    def _apply_v3(self) -> None:
+        """补齐 Bilibili 按接口共享的持久风控状态。"""
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bilibili_cooldowns (
+                endpoint_key TEXT PRIMARY KEY,
+                endpoint TEXT NOT NULL,
+                failure_count INTEGER NOT NULL,
+                failed_at REAL NOT NULL,
+                cooldown_until REAL NOT NULL,
+                code INTEGER,
+                http_status INTEGER
+            )
+            """
+        )
+
+    def get_bilibili_cooldown(self, endpoint_key: str) -> dict[str, Any] | None:
+        """读取接口的冷却状态，时间为 UTC Unix 秒。"""
+        row = self.connection.execute(
+            "SELECT * FROM bilibili_cooldowns WHERE endpoint_key = ?",
+            (endpoint_key,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def save_bilibili_cooldown(
+        self, endpoint_key: str, state: dict[str, Any], *, probe: float | None = None,
+    ) -> None:
+        """保存风控响应及冷却截止时间，保留更晚的并发截止时间。"""
+        with self.transaction():
+            self.connection.execute(
+                """
+                INSERT INTO bilibili_cooldowns (
+                    endpoint_key, endpoint, failure_count, failed_at, cooldown_until, code, http_status
+                ) VALUES (:endpoint_key, :endpoint, :failure_count, :failed_at, :cooldown_until, :code, :http_status)
+                ON CONFLICT(endpoint_key) DO UPDATE SET
+                    endpoint = excluded.endpoint,
+                    failure_count = excluded.failure_count,
+                    failed_at = excluded.failed_at,
+                    cooldown_until = excluded.cooldown_until,
+                    code = excluded.code,
+                    http_status = excluded.http_status
+                WHERE excluded.cooldown_until >= bilibili_cooldowns.cooldown_until
+                    OR bilibili_cooldowns.cooldown_until = :probe
+                """,
+                {**state, "endpoint_key": endpoint_key, "probe": probe},
+            )
+
+    def claim_bilibili_probe(self, endpoint_key: str, deadline: float, lease: float) -> bool:
+        """用原截止时间领取单次恢复探测，防止多个进程同时探测。"""
+        with self.transaction():
+            cursor = self.connection.execute(
+                "UPDATE bilibili_cooldowns SET cooldown_until = ? "
+                "WHERE endpoint_key = ? AND cooldown_until = ?",
+                (lease, endpoint_key, deadline),
+            )
+        return cursor.rowcount == 1
+
+    def clear_bilibili_cooldown(self, endpoint_key: str, lease: float) -> None:
+        """只清除当前探测持有的冷却状态，保留其他进程记录的失败。"""
+        with self.transaction():
+            self.connection.execute(
+                "DELETE FROM bilibili_cooldowns WHERE endpoint_key = ? AND cooldown_until = ?",
+                (endpoint_key, lease),
+            )
 
     def upsert_item(
         self,
@@ -873,16 +939,19 @@ class Database:
         account_id: int,
         content_type: str,
         error: str,
+        *,
+        status: str = 'failed',
     ) -> None:
         """保存来源失败原因但不推进成功检查点。"""
         with self.transaction():
             self.connection.execute(
                 """
                 UPDATE creator_checkpoints
-                SET last_status = 'failed', last_error = ?, updated_at = ?
+                SET last_status = ?, last_error = ?, updated_at = ?
                 WHERE account_id = ? AND content_type = ?
                 """,
                 (
+                    status,
                     error[:500],
                     now_iso(),
                     account_id,

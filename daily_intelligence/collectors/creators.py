@@ -14,7 +14,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
 import xml.etree.ElementTree as ElementTree
 
-from ..creator_service import CreatorWindow
+from ..creator_service import CreatorCoverageGap, CreatorWindow
 from ..creator_urls import extract_youtube_channel_id
 from ..models import CreatorAccount, CreatorUpdate
 from .bilibili_risk import (
@@ -34,6 +34,7 @@ DEFAULT_TIMEOUT_SECONDS = 15
 DEFAULT_RETRIES = 2
 MAX_BILIBILI_PAGES = 50
 MAX_DYNAMIC_PAGES = 50
+YOUTUBE_FEED_VISIBLE_LIMIT = 15
 
 
 class CreatorHttpError(RuntimeError):
@@ -45,10 +46,12 @@ class CreatorHttpError(RuntimeError):
         *,
         status_code: int | None = None,
         url: str | None = None,
+        retry_after: str | None = None,
     ) -> None:
         """保存可供上层分类的 HTTP 状态和脱敏 URL。"""
         self.status_code = status_code
-        self.url = url
+        self.url = url.split('?')[0] if url else None
+        self.retry_after = retry_after
         super().__init__(message)
 
 
@@ -75,12 +78,14 @@ class _HttpClient:
         self,
         url: str,
         headers: dict[str, str] | None = None,
+        *,
+        response_headers: dict[str, str] | None = None,
+        single_attempt: bool = False,
     ) -> bytes:
         """发送 GET 请求并对临时失败执行有限指数退避。"""
         last_error: Exception | None = None
-        for attempt in range(
-            self.retries + 1
-        ):
+        retries = 0 if single_attempt else self.retries
+        for attempt in range(retries + 1):
             request = Request(
                 url,
                 headers=headers or {},
@@ -92,6 +97,11 @@ class _HttpClient:
                     timeout=self.timeout,
                 )
                 try:
+                    if response_headers is not None:
+                        received = getattr(response, "headers", None)
+                        retry_after = received.get("Retry-After") if received else None
+                        if retry_after:
+                            response_headers["Retry-After"] = retry_after
                     return response.read()
                 finally:
                     close = getattr(
@@ -103,24 +113,27 @@ class _HttpClient:
                         close()
             except HTTPError as error:
                 last_error = error
+                retry_after = error.headers.get("Retry-After") if error.headers else None
+                error.close()
                 retryable = error.code in {
                     408,
                     425,
                     429,
                 } or error.code >= 500
-                if not retryable or attempt >= self.retries:
+                if not retryable or attempt >= retries:
                     raise CreatorHttpError(
                         f"HTTP {error.code} 请求失败: {url.split('?')[0]}",
                         status_code=error.code,
                         url=url,
-                    ) from error
+                        retry_after=retry_after,
+                    ) from None
             except (
                 OSError,
                 TimeoutError,
                 URLError,
             ) as error:
                 last_error = error
-                if attempt >= self.retries:
+                if attempt >= retries:
                     raise CreatorHttpError(
                         f"网络请求失败: {type(error).__name__}"
                     ) from error
@@ -273,61 +286,42 @@ class BilibiliClient(_HttpClient):
         }
         if self.cookie:
             headers["Cookie"] = self.cookie
-        self.risk_controller.before_request(
-            risk_key,
-        )
+        probe = self.risk_controller.before_request(risk_key)
+        response_headers: dict[str, str] = {}
+        accepted_codes = {0, None} | (allowed_codes or set())
         try:
-            payload = json.loads(
-                self._request_bytes(
-                    url,
-                    headers=headers,
-                ).decode("utf-8")
+            body = self._request_bytes(
+                url, headers=headers, response_headers=response_headers,
+                single_attempt=probe is not None,
             )
-        except CreatorHttpError as error:
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise CreatorHttpError("Bilibili 响应结构无效")
+        except (CreatorHttpError, UnicodeError, json.JSONDecodeError) as error:
+            http_error = error if isinstance(error, CreatorHttpError) else None
             risk_error = self.risk_controller.record_failure(
-                risk_key,
-                endpoint=endpoint,
-                http_status=error.status_code,
+                risk_key, endpoint=endpoint, probe=probe,
+                http_status=http_error.status_code if http_error else None,
+                retry_after=http_error.retry_after if http_error else response_headers.get("Retry-After"),
             )
             if risk_error is not None:
-                raise risk_error from error
-            raise
-        except (
-            UnicodeError,
-            json.JSONDecodeError,
-        ) as error:
-            raise CreatorHttpError("Bilibili 响应不是有效 JSON") from error
-        if not isinstance(payload, dict):
-            raise CreatorHttpError("Bilibili 响应结构无效")
-        code = payload.get("code")
-        accepted_codes = {
-            0,
-            None,
-        }
-        accepted_codes.update(
-            allowed_codes or set()
-        )
-        if code not in accepted_codes:
-            message = str(payload.get("message") or "未知错误")
-            if self.risk_controller.is_risk_control(
-                code=code,
-            ):
-                if risk_key == "video" and code == -352:
-                    self._wbi_cache = None
-                risk_error = self.risk_controller.record_failure(
-                    risk_key,
-                    endpoint=endpoint,
-                    code=code,
-                    message=message,
-                )
-                if risk_error is not None:
-                    raise risk_error
-            raise CreatorHttpError(
-                f"Bilibili 接口返回错误 {code}: {message[:120]}"
+                raise risk_error from None
+            if http_error is not None:
+                raise
+            raise CreatorHttpError("Bilibili 响应不是有效 JSON") from None
+        raw_code = payload.get("code")
+        code = raw_code if type(raw_code) is int else None
+        if raw_code is not None and (code is None or code not in accepted_codes):
+            if risk_key == "video" and code == -352:
+                self._wbi_cache = None
+            risk_error = self.risk_controller.record_failure(
+                risk_key, endpoint=endpoint, code=code, probe=probe,
+                retry_after=response_headers.get("Retry-After"),
             )
-        self.risk_controller.record_success(
-            risk_key,
-        )
+            if risk_error is not None:
+                raise risk_error
+            raise CreatorHttpError(f"Bilibili 接口返回错误，业务码 {code}")
+        self.risk_controller.record_success(risk_key, probe)
         return payload
 
 
@@ -357,6 +351,7 @@ class BilibiliCollector:
         )
         result: list[CreatorUpdate] = []
         seen: set[str] = set()
+        oldest = window.window_end
         for page in range(
             1,
             MAX_BILIBILI_PAGES + 1,
@@ -374,6 +369,8 @@ class BilibiliCollector:
                 ),
             )
             if not records:
+                if page > 1 and oldest > window.window_start:
+                    raise CreatorCoverageGap(window, oldest, result)
                 break
             data = payload.get("data") or {}
             page_meta = data.get("page") or {}
@@ -424,13 +421,14 @@ class BilibiliCollector:
                     continue
                 seen.add(update.external_id)
                 result.append(update)
-            if page_times and all(
-                value <= window.window_start
-                for value in page_times
-            ):
+            oldest = min([oldest, *page_times])
+            if page_times and max(page_times) <= window.window_start:
                 break
             if not has_more:
                 break
+        else:
+            if oldest > window.window_start:
+                raise CreatorCoverageGap(window, oldest, result)
         result.sort(
             key=lambda item: item.published_at,
             reverse=True,
@@ -454,6 +452,8 @@ class BilibiliCollector:
         result: list[CreatorUpdate] = []
         seen: set[str] = set()
         offset = ""
+        seen_offsets = {offset}
+        oldest = window.window_end
         for _ in range(
             MAX_DYNAMIC_PAGES
         ):
@@ -463,7 +463,11 @@ class BilibiliCollector:
             )
             data = payload.get("data") or {}
             records = data.get("items") or []
-            if not isinstance(records, list) or not records:
+            if not isinstance(records, list):
+                raise CreatorHttpError("Bilibili 动态列表结构无效")
+            if not records:
+                if data.get("has_more") or (offset and oldest > window.window_start):
+                    raise CreatorCoverageGap(window, oldest, result)
                 break
             page_times: list[datetime] = []
             for record in records:
@@ -481,11 +485,15 @@ class BilibiliCollector:
                 result.append(update)
             next_offset = str(data.get("offset") or "")
             has_more = bool(data.get("has_more"))
-            if not has_more or next_offset == offset:
+            oldest = min([oldest, *page_times])
+            if oldest <= window.window_start or not has_more:
                 break
-            if page_times and min(page_times) <= window.window_start:
-                break
+            if not next_offset or next_offset in seen_offsets:
+                raise CreatorCoverageGap(window, oldest, result)
+            seen_offsets.add(next_offset)
             offset = next_offset
+        else:
+            raise CreatorCoverageGap(window, oldest, result)
         result.sort(
             key=lambda item: item.published_at,
             reverse=True,
@@ -567,11 +575,9 @@ class YouTubeCollector:
         return parse_youtube_feed(
             self.client.fetch_feed(channel_id),
             window,
-            default_creator_name=_account_value(
-                account,
-                "display_name",
-            ),
+            default_creator_name=_account_value(account, "display_name"),
             channel_id=channel_id,
+            check_visibility=True,
         )
 
 
@@ -690,6 +696,8 @@ def parse_youtube_feed(
     window: CreatorWindow,
     default_creator_name: str = "",
     channel_id: str = "",
+    *,
+    check_visibility: bool = False,
 ) -> list[CreatorUpdate]:
     """解析 YouTube Atom XML，并拒绝重复或显式直播条目。"""
     try:
@@ -702,12 +710,9 @@ def parse_youtube_feed(
     )
     result: list[CreatorUpdate] = []
     seen: set[str] = set()
-    for entry in _xml_children(
-        root,
-        "entry",
-    ):
-        if _xml_has_live_marker(entry):
-            continue
+    entries = list(_xml_children(root, "entry"))
+    oldest = window.window_end
+    for entry in entries:
         video_id = _xml_child_text(
             entry,
             "videoId",
@@ -717,7 +722,9 @@ def parse_youtube_feed(
             "published",
         )
         published = _parse_platform_datetime(published_value)
-        if not video_id or video_id in seen or not published:
+        if published:
+            oldest = min(oldest, published)
+        if _xml_has_live_marker(entry) or not video_id or video_id in seen or not published:
             continue
         if not window.contains(published):
             continue
@@ -754,6 +761,8 @@ def parse_youtube_feed(
         key=lambda item: item.published_at,
         reverse=True,
     )
+    if check_visibility and len(entries) >= YOUTUBE_FEED_VISIBLE_LIMIT and oldest > window.window_start:
+        raise CreatorCoverageGap(window, oldest, result)
     return result
 
 

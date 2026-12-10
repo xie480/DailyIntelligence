@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from email.utils import format_datetime
 import json
+from pathlib import Path
 import unittest
 from urllib.error import HTTPError
 from urllib.request import Request
@@ -12,6 +15,8 @@ from daily_intelligence.collectors.bilibili_risk import (
     BilibiliRiskController,
 )
 from daily_intelligence.collectors.creators import BilibiliClient
+from daily_intelligence.database import Database
+from tests.test_support import temporary_directory
 
 
 class FakeClock:
@@ -333,6 +338,62 @@ class BilibiliClientRiskIntegrationTestCase(unittest.TestCase):
             len(opener.requests),
             5,
         )
+
+
+class PersistentBilibiliRiskTestCase(unittest.TestCase):
+    """用独立 SQLite 连接模拟 CLI 重启后的风控和探测。"""
+
+    def test_retry_after_is_shared_and_probe_failure_extends_cooldown(self) -> None:
+        """测试 HTTP-date、跨进程冷却、接口独立、脱敏及单次探测。"""
+        runtime = temporary_directory(prefix="daily-intelligence-risk-")
+        self.addCleanup(runtime.cleanup)
+        database_path = Path(runtime.name) / "intelligence.db"
+        clock = FakeClock()
+        clock.value = 1795392000
+        deadline = clock.value + 3600
+        headers = {"Retry-After": format_datetime(datetime.fromtimestamp(deadline, timezone.utc), usegmt=True)}
+        url = "https://api.bilibili.com/feed?token=SECRET_QUERY"
+        db = Database(database_path)
+        db.initialize()
+        first = SequenceOpener([HTTPError(url, 412, "SECRET_BODY", headers, None)])
+        client = BilibiliClient(
+            opener=first, cookie="SECRET_COOKIE",
+            risk_controller=BilibiliRiskController(database=db, clock=clock.now, sleep=clock.sleep),
+        )
+        with self.assertLogs("daily_intelligence.bilibili", level="INFO") as logs:
+            with self.assertRaises(BilibiliRiskControlError) as failure:
+                client.fetch_dynamic_page("123456")
+        self.assertNotIn("SECRET", " ".join(logs.output))
+        self.assertEqual(len(first.requests), 1)
+        self.assertFalse(failure.exception.skipped)
+        db.close()
+
+        reopened = Database(database_path)
+        self.addCleanup(reopened.close)
+        clock.value = deadline - 5
+        second = SequenceOpener([
+            FakeResponse(bilibili_nav_payload()), FakeResponse(bilibili_video_payload()),
+            HTTPError(url, 503, "SECRET_BODY", {}, None),
+        ])
+        client = BilibiliClient(
+            opener=second, retries=2,
+            risk_controller=BilibiliRiskController(database=reopened, clock=clock.now, sleep=clock.sleep),
+        )
+        with self.assertRaises(BilibiliRiskControlError) as skipped:
+            client.fetch_dynamic_page("654321")
+        self.assertTrue(skipped.exception.skipped)
+        self.assertEqual(len(second.requests), 0)
+        client.fetch_video_page("654321", 1)
+        self.assertEqual(len(second.requests), 2)
+
+        clock.value = deadline
+        with self.assertRaises(BilibiliRiskControlError) as probe_failure:
+            client.fetch_dynamic_page("654321")
+        self.assertIn("人工检查", str(probe_failure.exception))
+        with self.assertRaises(BilibiliRiskControlError) as skipped:
+            client.fetch_dynamic_page("123456")
+        self.assertTrue(skipped.exception.skipped)
+        self.assertEqual(len(second.requests), 3)
 
 
 if __name__ == "__main__":

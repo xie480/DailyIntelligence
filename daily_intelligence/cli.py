@@ -1154,6 +1154,9 @@ def _creator_collection_status(
             {
                 "platform": outcome.platform,
                 "content_type": outcome.content_type,
+                "account_key": outcome.account_key,
+                "status": outcome.status,
+                "last_success_end": outcome.last_success_end,
                 "error": outcome.error or "采集失败",
             }
             for outcome in result.failures

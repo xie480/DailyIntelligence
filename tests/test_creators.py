@@ -291,7 +291,7 @@ class CreatorFoundationTestCase(unittest.TestCase):
             upgraded.connection.execute(
                 "SELECT MAX(version) FROM schema_version"
             ).fetchone()[0],
-            2,
+            3,
         )
 
 
@@ -645,6 +645,7 @@ class CreatorCollectionTestCase(unittest.TestCase):
             "https://space.bilibili.com/123456",
             owner_key="qq:owner",
             display_name="测试 UP 主",
+            created_at="2026-11-22T00:00:00+00:00",
         )
         self.collector = FakeCreatorCollector()
         self.service = CreatorUpdatesService(

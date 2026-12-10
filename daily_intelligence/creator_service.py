@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .collectors.bilibili_risk import BilibiliRiskControlError, BilibiliRiskController
 from .config import (
     DEFAULT_TIMEZONE,
     load_project_settings,
@@ -17,6 +19,11 @@ from .models import CreatorAccount, CreatorUpdate
 
 
 UTC = timezone.utc
+BILIBILI_PAUSE_SETTINGS = {
+    "video": "BILIBILI_PAUSE_VIDEO",
+    "dynamic": "BILIBILI_PAUSE_DYNAMIC",
+}
+
 CREATOR_CONTENT_TYPES = {
     "video",
     "dynamic",
@@ -54,6 +61,30 @@ class CreatorWindow:
         """判断发布时间是否满足 window_start < time <= window_end。"""
         current = _as_utc(published_at)
         return self.window_start < current <= self.window_end
+
+
+class CreatorCoverageGap(RuntimeError):
+    """保存分页或平台可见范围不足时仍已核实的条目及缺口。"""
+
+    def __init__(self, window: CreatorWindow, oldest: datetime, updates: list[CreatorUpdate]) -> None:
+        """记录采集窗口内未被覆盖的部分及可展示的条目。"""
+        self.updates = updates
+        super().__init__(
+            f"分页或可见范围不足，未覆盖区间 ({window.window_start.isoformat()}, "
+            f"{min(oldest, window.window_end).isoformat()}]"
+        )
+
+
+class CreatorCoverageGap(RuntimeError):
+    """保存分页或平台可见范围不足时仍已核实的条目及缺口。"""
+
+    def __init__(self, window: CreatorWindow, oldest: datetime, updates: list[CreatorUpdate]) -> None:
+        """记录采集窗口内未被覆盖的部分及可展示的条目。"""
+        self.updates = updates
+        super().__init__(
+            f"分页或可见范围不足，未覆盖区间 ({window.window_start.isoformat()}, "
+            f"{min(oldest, window.window_end).isoformat()}]"
+        )
 
 
 def calculate_creator_window(
@@ -313,6 +344,7 @@ class CreatorSourceOutcome:
     status: str
     event_count: int = 0
     error: str | None = None
+    last_success_end: str | None = None
 
 
 @dataclass(slots=True)
@@ -330,7 +362,7 @@ class CreatorCollectionResult:
         return [
             outcome
             for outcome in self.outcomes
-            if outcome.status == "failed"
+            if outcome.status != "success"
         ]
 
     @property
@@ -368,6 +400,7 @@ class CreatorUpdatesService:
                 bilibili_collector = BilibiliCollector(
                     BilibiliClient(
                         cookie=_bilibili_cookie(),
+                        risk_controller=BilibiliRiskController(database=database),
                     )
                 )
             if youtube_collector is None:
@@ -415,7 +448,7 @@ class CreatorUpdatesService:
         ):
             status = "success"
         elif any(
-            outcome.status == "success"
+            outcome.status in {"success", "partial"}
             for outcome in outcomes
         ):
             status = "partial"
@@ -436,6 +469,8 @@ class CreatorUpdatesService:
         values: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
         for outcome in result.outcomes:
+            if outcome.status not in {"success", "partial"}:
+                continue
             account = self.database.get_creator_account(
                 outcome.platform,
                 outcome.account_key,
@@ -454,7 +489,9 @@ class CreatorUpdatesService:
                     str(event.get("content_type") or ""),
                     str(event.get("external_id") or ""),
                 )
-                if key in seen:
+                if key in seen or (
+                    outcome.status == "partial" and event["collection_run_key"] != result.run_key
+                ):
                     continue
                 seen.add(key)
                 values.append(event)
@@ -553,71 +590,48 @@ class CreatorUpdatesService:
             "running",
             finished=False,
         )
-        try:
-            updates = self._invoke_collector(
-                account,
-                content_type,
-                window,
-            )
-            filtered = [
-                update
-                for update in updates
-                if update.content_type == content_type
-                and window.contains(
-                    _parse_datetime(update.published_at)
-                    or window.window_start
-                )
-            ]
-            event_count = self.database.save_creator_events(
-                account_id,
-                run_key,
-                filtered,
-            )
-            self.database.save_creator_source_run(
-                run_key,
-                account_id,
-                content_type,
-                window.window_start.isoformat(),
-                window.window_end.isoformat(),
-                "success",
-                event_count=event_count,
-            )
-            return CreatorSourceOutcome(
-                account_id=account_id,
-                platform=account["platform"],
-                account_key=account["account_key"],
-                content_type=content_type,
-                window_start=window.window_start,
-                window_end=window.window_end,
-                status="success",
-                event_count=event_count,
-            )
-        except Exception as error:
-            safe_error = f"{type(error).__name__}: {str(error)[:300]}"
-            self.database.mark_creator_checkpoint_failure(
-                account_id,
-                content_type,
-                safe_error,
-            )
-            self.database.save_creator_source_run(
-                run_key,
-                account_id,
-                content_type,
-                window.window_start.isoformat(),
-                window.window_end.isoformat(),
-                "failed",
-                error=safe_error,
-            )
-            return CreatorSourceOutcome(
-                account_id=account_id,
-                platform=account["platform"],
-                account_key=account["account_key"],
-                content_type=content_type,
-                window_start=window.window_start,
-                window_end=window.window_end,
-                status="failed",
-                error=safe_error,
-            )
+        status = "success"
+        safe_error = None
+        updates: list[CreatorUpdate] = []
+        pause_setting = BILIBILI_PAUSE_SETTINGS.get(content_type) if account["platform"] == "bilibili" else None
+        if pause_setting and os.environ.get(pause_setting, "").strip() == "1":
+            status = "paused"
+            safe_error = f"已配置暂停（{pause_setting}）"
+        else:
+            try:
+                updates = self._invoke_collector(account, content_type, window)
+            except CreatorCoverageGap as error:
+                status = "partial"
+                safe_error = str(error)
+                updates = error.updates
+            except BilibiliRiskControlError as error:
+                status = "cooldown" if error.skipped else "failed"
+                safe_error = str(error)
+            except Exception as error:
+                status = "failed"
+                # 外部 Bilibili 响应可能回显敏感参数。客户端已记录脱敏诊断。
+                safe_error = type(error).__name__
+                if account["platform"] != "bilibili":
+                    safe_error = f"{safe_error}: {str(error)[:300]}"
+        filtered = [
+            update for update in updates
+            if update.content_type == content_type
+            and window.contains(_parse_datetime(update.published_at) or window.window_start)
+        ]
+        event_count = self.database.save_creator_events(account_id, run_key, filtered)
+        if status != "success":
+            self.database.mark_creator_checkpoint_failure(account_id, content_type, safe_error or status, status=status)
+        self.database.save_creator_source_run(
+            run_key, account_id, content_type,
+            window.window_start.isoformat(), window.window_end.isoformat(),
+            status, event_count=event_count, error=safe_error,
+        )
+        return CreatorSourceOutcome(
+            account_id=account_id, platform=account["platform"], account_key=account["account_key"],
+            content_type=content_type, window_start=window.window_start, window_end=window.window_end,
+            status=status, event_count=event_count, error=safe_error,
+            last_success_end=checkpoint["last_success_end"] if checkpoint else None,
+        )
 
     def _invoke_collector(
         self,
