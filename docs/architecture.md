@@ -9,11 +9,11 @@
 | 模块 | 职责 | 外部依赖 |
 | --- | --- | --- |
 | config.py | 运行目录、文件路径、时区 | Python 标准库 |
-| database.py | SQLite v2 schema、迁移、事务、运行锁、反馈和创作者检查点 | sqlite3 |
+| database.py | SQLite v3 schema、迁移、事务、运行锁、反馈和创作者检查点 | sqlite3 |
 | collectors/github.py | GitHub Search/Release API、重试、仓库字段转换 | urllib |
 | collectors/rss.py | RSS/Atom XML、时间窗口、摘要清洗 | urllib、xml.etree |
 | collectors/creators.py | Bilibili WBI/投稿/动态与 YouTube Atom Feed 采集 | urllib、xml.etree |
-| collectors/bilibili_risk.py | Bilibili 风控错误分类、请求间隔和进程内冷却 | time、urllib.parse |
+| collectors/bilibili_risk.py | Bilibili 风控错误分类、请求间隔、SQLite UTC 冷却和恢复探测 | time、sqlite3 |
 | creator_urls.py | Bilibili UID、YouTube Channel ID/handle 链接解析 | urllib.parse、re |
 | creator_service.py | 授权账号 CRUD、窗口计算、来源隔离和检查点最终化 | sqlite3、datetime |
 | deduplication.py | URL、Hash、相似度和关联来源 | hashlib、difflib |
@@ -21,6 +21,7 @@
 | handoff.py | Hermes 搜索/项目分析 JSON 校验、原子落盘、导入 | json、tempfile |
 | recommendations.py | 兴趣匹配、重要性、可信度、时效、Star、探索位和历史冷却评分 | 标准库 |
 | report.py | 分区 Markdown、质量指标、QQ Markdown、长消息拆分和原子落盘 | pathlib |
+| luna.py | 当次 handoff 校验、按日期与聊天保存报告及投递状态 | sqlite3、zoneinfo |
 | cli.py | 命令编排和错误边界 | argparse |
 
 ## 3. 数据流
@@ -58,7 +59,7 @@ flowchart TD
     P[QQ Bot 入站上下文] --> A
 ~~~~
 
-## 4. SQLite v2 表
+## 4. SQLite 表
 
 ### items
 
@@ -120,3 +121,12 @@ Hermes 只把当前私聊上下文中的真实 sender ID 传给 CLI。授权表�
 - 腾讯 QQ 官方 API 的主动推送、目标会话、Markdown/媒体上传限制需要按目标适配器再次确认；项目只生成可上传的 `.qq.md` 附件和消息片段。
 - GitHub Trending 没有稳定官方 API；默认 CLI 使用官方 Search API，同时提供 parse_trending_html 解析 Hermes 提供的页面补充，并要求保留原文链接。
 
+
+
+## Luna 入口与创作者降级
+
+Luna 和 Hermes 共享推荐引擎、日报渲染及 SQLite 数据模型。Luna 的搜索交接以带偏移的运行开始时间绑定到本次运行，使用独立交接文件。新闻候选在评分前校验首发时间、原文证据和搜索状态，RSS 补充旧闻退出 Luna 候选。Hermes 使用原来的交接与 QQ 阅读版命令。
+
+SQLite v3 新增两张表。bilibili_cooldowns 存接口类别、UTC Unix 时间、状态码和连续失败数。到期后的探测由 SQLite 条件更新领取。luna_reports 以日期和聊天目标为主键，保存实际报告路径及投递状态，sending 也用条件更新领取。CLI 只登记投递状态，消息由 Luna 通过当前私聊交付。
+
+单个创作者的失败、冷却、暂停与分页缺口记录在 creator_source_runs，保留已有成功游标。只展示本轮核实的创作者条目。完整报告可靠保存后，成功来源才推进自己的检查点。真实云端验证与切换步骤见 [Luna 部署说明](../deployment/LUNA_INSTALL.md)。

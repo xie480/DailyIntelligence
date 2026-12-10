@@ -1,6 +1,6 @@
 # Daily Intelligence
 
-Daily Intelligence 是一个面向 Hermes Agent 的轻量个人技术情报系统。第三轮升级后，它使用 Python 标准库、SQLite、JSON 和 Markdown，代码与运行数据分离，不增加常驻服务、Web Dashboard 或额外机器人。
+Daily Intelligence 是一个支持 Hermes Agent 和 Luna 的轻量个人技术情报系统。第三轮升级后，它使用 Python 标准库、SQLite、JSON 和 Markdown，代码与运行数据分离，不增加常驻服务、Web Dashboard 或额外机器人。
 
 ## 目标与边界
 
@@ -136,7 +136,7 @@ GitHub 专用代理使用 `GITHUB_PROXY` 配置，优先级为进程级 `GITHUB_
 
 创作者管理默认不需要配置授权环境变量：首次私聊的真实 sender ID 会写入 SQLite 授权表并成为首个 owner。`CREATOR_ADMIN_KEYS` 是可选的预置/多管理员白名单，多个值用逗号或分号分隔；`CREATOR_OWNER_KEY` 仅用于本地 CLI 省略参数，Hermes 应优先传入当前私聊 sender ID。Bilibili 动态接口需要 Cookie 时在本机 `.env` 设置 `BILIBILI_COOKIE`，该值只在内存中用于请求，不写入 SQLite、日志、日报或 Git。
 
-Bilibili 客户端包含独立的风控处理层：识别业务码 `-352`、`-412` 和 HTTP `412`，对相邻请求保持 1 秒最小间隔，触发风控后默认冷却 15 分钟并按接口指数延长，冷却期内不会再次请求。视频接口的 `-352` 会清理 WBI 缓存，冷却结束后的下一次请求重新读取 WBI key。风控状态只存在当前 Python 进程，真实平台 Cookie、网络和接口可用性仍需在目标环境验证。
+Bilibili 风控状态按接口类别写入运行目录的 SQLite。HTTP `412`、业务码 `-352` 和 `-412` 会触发冷却，重启后仍有效。有效的 `Retry-After` 可以延长等待。配置进程环境变量 `BILIBILI_PAUSE_VIDEO=1` 或 `BILIBILI_PAUSE_DYNAMIC=1` 可单独暂停相应日报采集。两类接口的真实可用性需在目标环境验证。
 
 配置模块根据源码位置解析项目根目录，不依赖当前工作目录、Hermes Gateway 环境继承或 GitHub CLI。GitHub API 的 Token 只在进程运行时由统一配置模块读取，请求固定使用 `https://api.github.com`、`Accept: application/vnd.github+json`、`X-GitHub-Api-Version: 2022-11-28` 和 `User-Agent: DailyIntelligence`；Token 只放在 `Authorization: Bearer ...` 请求头中，不进入 URL、数据库或缓存。客户端拒绝非 HTTPS、非 `api.github.com` 地址和重定向，并把错误中的 Token 清理后再交给 CLI。401 会提示 Token 无效或已过期，403/429 按限流响应头和有限指数退避处理。
 
@@ -151,6 +151,10 @@ python -m unittest discover -s tests -v
 ~~~~
 
 当前测试使用 Fake opener，不向真实 GitHub、RSS、QQ Bot 或 Hermes 发送请求。
+
+## Luna 使用方式
+
+用 [Luna Skill](skills/daily-intelligence-luna/SKILL.md) 核实新闻原文、导入本次 handoff，并读取 `report --json` 返回的 `report_path` 向当前 ChatGPT 私聊投递。部署时为 Luna 指定独立数据目录和时区。同日同聊天的投递重试复用已生成报告，发送结果由 Luna 单独确认。备份、暂停 B 站来源和生产切换见 [Luna 部署说明](deployment/LUNA_INSTALL.md)。
 
 ## Hermes 使用方式
 
