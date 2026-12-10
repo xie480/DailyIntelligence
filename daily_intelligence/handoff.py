@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 from .database import Database
@@ -222,11 +222,15 @@ def import_handoff(
     database: Database,
     source_path: Path | str,
     target_path: Path | str | None = None,
+    *,
+    validate_run: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """导入搜索新闻和项目分析，并可把已校验文件保存到运行目录。"""
+    """导入搜索新闻和项目分析，Luna 可以先校验本次运行的交接。"""
     payload = load_handoff(
         source_path,
     )
+    if validate_run is not None:
+        payload = validate_run(payload)
     if target_path is not None:
         write_handoff(
             target_path,
@@ -242,12 +246,11 @@ def import_handoff(
             limit=5000,
         )
     ]
-    merged_items = deduplicate_items(
-        [
-            *existing_items,
-            *incoming_items,
-        ]
+    # Luna 同等可信的重复条目优先采用本次核实的原文和日期。
+    candidates = (
+        [*incoming_items, *existing_items] if validate_run else [*existing_items, *incoming_items]
     )
+    merged_items = deduplicate_items(candidates)
     for item in merged_items:
         database.upsert_item(
             item,
@@ -387,7 +390,7 @@ def _normalize_news(
                     raw.get("why_it_matters"),
                     "why_it_matters",
                 ),
-                "source_verified": bool(raw.get("source_verified")),
+                "source_verified": raw.get("source_verified") is True,
                 "evidence_urls": _url_list(
                     raw.get("evidence_urls"),
                     "evidence_urls",

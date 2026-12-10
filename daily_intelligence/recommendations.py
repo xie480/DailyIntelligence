@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .config import now_iso
 from .database import Database
@@ -35,6 +35,7 @@ class RecommendationEngine:
         item_type: str | None = None,
         now: datetime | None = None,
         record: bool = True,
+        candidate_filter: Callable[[dict[str, Any]], bool] | None = None,
     ) -> list[dict[str, Any]]:
         """返回排序后的推荐，并可记录本次推荐历史。"""
         profile = self.profile.load()
@@ -55,6 +56,8 @@ class RecommendationEngine:
         )
         results: list[dict[str, Any]] = []
         for item in candidates:
+            if candidate_filter is not None and not candidate_filter(item):
+                continue
             item_id = int(item["id"])
             if item_id in recent_ids and not self._has_cooldown_override(
                 item,

@@ -12,6 +12,7 @@ from .config import (
     DEFAULT_TIMEZONE,
     load_project_settings,
     now_in_timezone,
+    timezone_or_default,
 )
 from .creator_urls import CreatorUrlError, parse_creator_url
 from .database import Database
@@ -468,6 +469,8 @@ class CreatorUpdatesService:
         """读取各来源窗口内已保存事件，供日报章节渲染。"""
         values: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
+        zone = timezone_or_default(self.timezone_name)
+        report_day = result.window_end.astimezone(zone).date()
         for outcome in result.outcomes:
             if outcome.status not in {"success", "partial"}:
                 continue
@@ -489,11 +492,11 @@ class CreatorUpdatesService:
                     str(event.get("content_type") or ""),
                     str(event.get("external_id") or ""),
                 )
-                if key in seen or (
-                    outcome.status == "partial" and event["collection_run_key"] != result.run_key
-                ):
+                if key in seen or event["collection_run_key"] != result.run_key:
                     continue
                 seen.add(key)
+                published = _parse_datetime(event["published_at"])
+                event["historical_backfill"] = published is not None and published.astimezone(zone).date() < report_day
                 values.append(event)
         values.sort(
             key=lambda event: str(
@@ -517,9 +520,8 @@ class CreatorUpdatesService:
                 outcome.content_type,
                 outcome.window_end.isoformat(),
             )
-        self.database.set_creator_global_success(
-            result.window_end.isoformat()
-        )
+        if result.successful:
+            self.database.set_creator_global_success(result.window_end.isoformat())
 
     @staticmethod
     def _content_types(

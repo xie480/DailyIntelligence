@@ -437,7 +437,8 @@ class DailyReportRenderer:
         search_status = status.get("search_status") or {}
         lines = [
             "GitHub：日报中展示 "
-            f"{sum(item.get('item_type') == 'github' for item in items)} 个项目。",
+            f"{sum(item.get('item_type') == 'github' for item in items)} 个项目。"
+            + (f" 采集状态 {status['github_status']}。" if "github_status" in status else ""),
             f"RSS：{status.get('rss_status') or '状态未提供'}。",
             "Web Search：",
         ]
@@ -622,6 +623,8 @@ class DailyReportRenderer:
             else f"{index}. {creator_name}（"
             f"{metadata.get('dynamic_type') or '动态'}）",
         ]
+        if update.get("historical_backfill"):
+            lines.append("   历史补采")
         if content_type == "dynamic":
             lines.append(
                 "   内容："
@@ -1245,11 +1248,14 @@ def save_report(
     paths: RuntimePaths,
     markdown: str,
     report_date: date,
+    *,
+    report_dir: Path | None = None,
 ) -> Path:
-    """以原子替换方式保存指定日期的完整 Markdown 日报。"""
-    report_path = paths.reports_dir / f"{report_date.isoformat()}.md"
+    """把完整 Markdown 日报原子保存到默认目录或 Luna 的聊天目录。"""
+    directory = report_dir or paths.reports_dir
+    report_path = directory / f"{report_date.isoformat()}.md"
     return _save_markdown(
-        paths.reports_dir,
+        directory,
         report_path,
         markdown,
     )

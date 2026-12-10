@@ -263,6 +263,18 @@ class Database:
             """
         )
 
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS luna_reports (
+                report_date TEXT NOT NULL,
+                target TEXT NOT NULL,
+                state TEXT NOT NULL,
+                payload TEXT,
+                PRIMARY KEY (report_date, target)
+            )
+            """
+        )
+
     def get_bilibili_cooldown(self, endpoint_key: str) -> dict[str, Any] | None:
         """读取接口的冷却状态，时间为 UTC Unix 秒。"""
         row = self.connection.execute(
@@ -1016,52 +1028,30 @@ class Database:
         )
         return result
 
+    def get_run(self, run_key: str) -> dict[str, Any] | None:
+        """按运行键读取起止时间和采集状态。"""
+        row = self.connection.execute("SELECT * FROM runs WHERE run_key = ?", (run_key,)).fetchone()
+        return dict(row) if row else None
+
     def begin_run(
         self,
         run_type: str,
         run_key: str,
     ) -> bool:
         """登记一次运行，成功或运行中的同一键会被幂等拦截。"""
-        current_time = now_iso()
         with self.transaction():
-            row = self.connection.execute(
-                "SELECT status FROM runs WHERE run_key = ?",
-                (run_key,),
-            ).fetchone()
-            if row and row["status"] in {
-                "running",
-                "success",
-            }:
-                return False
-            if row:
-                self.connection.execute(
-                    """
-                    UPDATE runs
-                    SET run_type = ?, status = 'running',
-                        started_at = ?, finished_at = NULL, error = NULL
-                    WHERE run_key = ?
-                    """,
-                    (
-                        run_type,
-                        current_time,
-                        run_key,
-                    ),
-                )
-            else:
-                self.connection.execute(
-                    """
-                    INSERT INTO runs(
-                        run_key, run_type, status, started_at
-                    )
-                    VALUES (?, ?, 'running', ?)
-                    """,
-                    (
-                        run_key,
-                        run_type,
-                        current_time,
-                    ),
-                )
-        return True
+            cursor = self.connection.execute(
+                """
+                INSERT INTO runs (run_key, run_type, status, started_at)
+                VALUES (?, ?, 'running', ?)
+                ON CONFLICT(run_key) DO UPDATE SET
+                    run_type = excluded.run_type, status = 'running',
+                    started_at = excluded.started_at, finished_at = NULL, error = NULL
+                WHERE runs.status NOT IN ('running', 'success')
+                """,
+                (run_key, run_type, now_iso()),
+            )
+        return cursor.rowcount == 1
 
     def finish_run(
         self,

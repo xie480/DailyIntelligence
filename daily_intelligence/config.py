@@ -460,3 +460,13 @@ def configure_logging(
     )
     return logger
 
+
+
+def close_runtime_logging(paths: RuntimePaths) -> None:
+    """在 CLI 返回时释放本次日志句柄，允许 Windows 清理或移动运行目录。"""
+    logger = logging.getLogger("daily_intelligence")
+    target_path = str(paths.log_path.resolve())
+    for handler in list(logger.handlers):
+        if getattr(handler, "baseFilename", None) == target_path:
+            logger.removeHandler(handler)
+            handler.close()

@@ -38,7 +38,10 @@ class _RiskState:
 
 def _utc_text(seconds: float) -> str:
     """把 Unix 秒转成用于诊断的 UTC 时间。"""
-    return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+    try:
+        return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return f"UTC Unix {seconds:g}"
 
 
 def _retry_after_seconds(value: str | None, now: float) -> float:
@@ -69,7 +72,12 @@ class BilibiliRiskControlError(RuntimeError):
         self.retry_after_seconds = max(0.0, state.cooldown_until - now)
         self.failed_at = _utc_text(state.failed_at)
         self.next_check_at = _utc_text(state.cooldown_until)
-        status = f"HTTP {self.http_status}" if self.http_status is not None else f"code={self.code}"
+        if self.http_status is not None:
+            status = f"HTTP {self.http_status}"
+        elif self.code is not None:
+            status = f"code={self.code}"
+        else:
+            status = "无响应状态码"
         action = "冷却跳过（未发请求）" if skipped else "请求失败"
         manual_check = "，持续失败，请人工检查平台可达性和授权" if state.failure_count > 1 else ""
         super().__init__(
@@ -168,7 +176,8 @@ class BilibiliRiskController:
         """记录真实失败。探测失败也延长降级，返回风控诊断供日报展示。"""
         now = self._clock()
         safe_endpoint = urlsplit(endpoint).path
-        if probe is None and not self.is_risk_control(code, http_status):
+        server_wait = _retry_after_seconds(retry_after, now)
+        if probe is None and not server_wait and not self.is_risk_control(code, http_status):
             LOGGER.warning(
                 "Bilibili %s 请求失败，接口 %s，HTTP %s，业务码 %s，检查时间 %s，下次可检查 未设冷却",
                 endpoint_key, safe_endpoint, http_status, code, _utc_text(now),
@@ -177,7 +186,7 @@ class BilibiliRiskController:
         previous = self._get_state(endpoint_key)
         failures = (previous.failure_count if previous else 0) + 1
         cooldown = min(self.max_cooldown_seconds, self.base_cooldown_seconds * 2 ** min(failures - 1, 53))
-        cooldown = max(cooldown, _retry_after_seconds(retry_after, now))
+        cooldown = max(cooldown, server_wait)
         previous_deadline = previous.cooldown_until if previous and probe is None else now
         state = _RiskState(safe_endpoint, failures, now, max(previous_deadline, now + cooldown), code, http_status)
         if self._database is not None:

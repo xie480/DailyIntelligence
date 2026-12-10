@@ -229,14 +229,8 @@ class RSSCollector:
         link = self._entry_link(entry)
         if not title or not link:
             return None
-        published = self._parse_datetime(
-            self._child_text(
-                entry,
-                "pubDate",
-            )
-            or self._child_text(entry, "published")
-            or self._child_text(entry, "updated")
-        )
+        raw_publication = self._child_text(entry, "pubDate") or self._child_text(entry, "published")
+        published = self._parse_datetime(raw_publication or self._child_text(entry, "updated"))
         if published and published < supplement_cutoff:
             return None
         summary = self._strip_html(
@@ -262,6 +256,7 @@ class RSSCollector:
                 "is_primary": is_primary,
                 "is_supplement": bool(published and not is_primary),
                 "collected_at": current.isoformat(),
+                "has_publication_date": bool(raw_publication and published),
             },
         )
 

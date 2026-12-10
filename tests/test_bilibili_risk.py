@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from email.utils import format_datetime
 import json
+import subprocess
+import sys
 from pathlib import Path
 import unittest
 from urllib.error import HTTPError
@@ -267,6 +269,26 @@ class BilibiliClientRiskIntegrationTestCase(unittest.TestCase):
             1,
         )
 
+    def test_successful_http_with_risk_code_respects_retry_after(self) -> None:
+        """HTTP 200 中的业务码 -412 也采用服务端冷却。"""
+        clock = FakeClock()
+        response = FakeResponse(b'{"code": -412, "message": "SECRET"}')
+        response.headers = {"Retry-After": "10800"}
+        opener = SequenceOpener([response])
+        client = BilibiliClient(
+            opener=opener,
+            risk_controller=BilibiliRiskController(clock=clock.now, sleep=clock.sleep),
+        )
+        with self.assertRaises(BilibiliRiskControlError) as failure:
+            client.fetch_dynamic_page("123456")
+        self.assertEqual(failure.exception.code, -412)
+        self.assertEqual(failure.exception.retry_after_seconds, 10800)
+        self.assertNotIn("SECRET", str(failure.exception))
+        clock.value = 10799
+        with self.assertRaises(BilibiliRiskControlError):
+            client.fetch_dynamic_page("123456")
+        self.assertEqual(len(opener.requests), 1)
+
     def test_code_minus_352_refreshes_wbi_on_next_allowed_request(self) -> None:
         """-352 应清理旧 WBI，冷却后下一次请求重新获取 key。"""
         clock = FakeClock()
@@ -367,6 +389,29 @@ class PersistentBilibiliRiskTestCase(unittest.TestCase):
         self.assertEqual(len(first.requests), 1)
         self.assertFalse(failure.exception.skipped)
         db.close()
+
+        child = subprocess.run(
+            [sys.executable, "-c", """
+import sys
+from daily_intelligence.collectors.bilibili_risk import BilibiliRiskControlError, BilibiliRiskController
+from daily_intelligence.collectors.creators import BilibiliClient
+from daily_intelligence.database import Database
+from tests.test_bilibili_risk import SequenceOpener
+database = Database(sys.argv[1])
+opener = SequenceOpener([])
+controller = BilibiliRiskController(database=database, clock=lambda: float(sys.argv[2]))
+try:
+    BilibiliClient(opener=opener, risk_controller=controller).fetch_dynamic_page("999")
+except BilibiliRiskControlError as error:
+    assert error.skipped
+else:
+    raise AssertionError("冷却应该跳过")
+assert not opener.requests
+database.close()
+""", str(database_path), str(deadline - 5)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
 
         reopened = Database(database_path)
         self.addCleanup(reopened.close)

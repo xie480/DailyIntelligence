@@ -14,11 +14,13 @@ from typing import Any, Iterable
 from . import __version__
 from .collectors.github import GitHubClient, GitHubCollector
 from .collectors.rss import RSSCollector
+from .collectors.bilibili_risk import BilibiliRiskController
 from .collectors.creators import BilibiliClient, YouTubeClient
 from .config import (
     DEFAULT_DATA_DIR,
     DEFAULT_TIMEZONE,
     RuntimePaths,
+    close_runtime_logging,
     configure_logging,
     date_in_timezone,
     load_project_settings,
@@ -32,6 +34,7 @@ from .creator_service import (
 from .creator_urls import CreatorUrlError, parse_creator_url
 from .database import Database
 from .handoff import import_handoff, load_handoff
+from .luna import DELIVERY_TRANSITIONS, LunaReportStore, LunaRun
 from .models import Item
 from .profile import InterestProfileStore
 from .recommendations import RecommendationEngine
@@ -141,7 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--data-dir",
-        default=str(DEFAULT_DATA_DIR),
+        default=None,
         help="运行数据目录，默认使用 E:\\\\HermesData\\\\daily-intelligence",
     )
     parser.add_argument(
@@ -151,7 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--timezone",
-        default=DEFAULT_TIMEZONE,
+        default=None,
         help="日报和运行锁使用的 IANA 时区",
     )
     subparsers = parser.add_subparsers(
@@ -192,6 +195,8 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Hermes 生成的结构化交接 JSON",
     )
+
+    handoff_parser.add_argument("--luna-run-start", help="Luna 本次运行开始时间（含时区）")
 
     recommend_parser = subparsers.add_parser(
         "recommend",
@@ -302,6 +307,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="输出本次生成的结构化路径结果",
     )
+
+    report_parser.add_argument("--luna-run-start", help="Luna 本次运行开始时间（含时区）")
+    report_parser.add_argument("--luna-target", help="当前 ChatGPT 私聊的稳定标识")
+    delivery_parser = subparsers.add_parser("luna-delivery", help="查询或更新本地 Luna 日报投递状态")
+    _add_runtime_overrides(delivery_parser)
+    delivery_parser.add_argument("--date", dest="report_date", type=date.fromisoformat, required=True)
+    delivery_parser.add_argument("--luna-target", required=True)
+    delivery_parser.add_argument("--state", choices=DELIVERY_TRANSITIONS, help="省略时只查询")
 
     read_report_parser = subparsers.add_parser(
         "read-report",
@@ -457,6 +470,15 @@ def main(
     """解析参数并执行一个 CLI 子命令。"""
     parser = build_parser()
     args = parser.parse_args(argv)
+    luna_target = getattr(args, "luna_target", None)
+    luna_start = getattr(args, "luna_run_start", None)
+    if args.command == "luna-delivery" or luna_target is not None or luna_start is not None:
+        if not args.data_dir or not args.timezone:
+            parser.error("Luna 需要显式指定 --data-dir 和 --timezone")
+        if args.command in {"report", "luna-delivery"} and not (luna_target or "").strip():
+            parser.error("Luna 日报需要 --luna-target")
+    args.data_dir = args.data_dir or str(DEFAULT_DATA_DIR)
+    args.timezone = args.timezone or DEFAULT_TIMEZONE
     try:
         return _dispatch(args)
     except KeyboardInterrupt:
@@ -471,6 +493,8 @@ def main(
             file=sys.stderr,
         )
         return 1
+    finally:
+        close_runtime_logging(RuntimePaths.from_data_dir(args.data_dir))
 
 
 def _dispatch(
@@ -487,6 +511,7 @@ def _dispatch(
         "query": _query,
         "profile": _profile,
         "report": _report,
+        "luna-delivery": _luna_delivery,
         "read-report": _read_report,
         "read-qq-report": _read_report,
         "creator": _creator,
@@ -804,23 +829,24 @@ def _import_handoff(
         now=current,
     )
     run_key = f"web-search:{logical_date.isoformat()}"
-    if not database.begin_run(
-        "web_search",
-        run_key,
-    ):
-        database.close()
-        print("今日 Web Search 交接已完成或正在运行")
-        return 0
+    started = False
     try:
+        luna = LunaRun(args.luna_run_start, args.timezone, current) if args.luna_run_start is not None else None
+        if luna is not None:
+            run_key = luna.key
+            luna.validate(load_handoff(args.file))
+        started = database.begin_run("web_search", run_key)
+        if not started:
+            if luna is not None and database.get_run(run_key)["status"] != "success":
+                raise ValueError("本次 Luna 交接仍在导入")
+            print("Web Search 交接已完成或正在运行")
+            return 0
         result = import_handoff(
-            database,
-            args.file,
-            paths.handoff_path,
+            database, args.file, luna.handoff_path(paths) if luna else paths.handoff_path,
+            validate_run=luna.validate if luna else None,
         )
-        database.finish_run(
-            run_key,
-            "success",
-        )
+        # 这里记录交接是否导入。各领域的搜索结果仍以 search_status 为准。
+        database.finish_run(run_key, "success")
         print(
             "Web Search 交接完成："
             f"导入 {result['news_imported']} 条新闻，"
@@ -828,11 +854,8 @@ def _import_handoff(
         )
         return 0
     except Exception as error:
-        database.finish_run(
-            run_key,
-            "failed",
-            str(error),
-        )
+        if started:
+            database.finish_run(run_key, "failed", str(error))
         print(
             f"Web Search 交接失败：{error}",
             file=sys.stderr,
@@ -951,6 +974,8 @@ def _report(
     database: Database | None = None
     report_path: Path | None = None
     qq_report_path: Path | None = None
+    luna_store: LunaReportStore | None = None
+    luna_claimed = False
     json_output = bool(
         getattr(
             args,
@@ -971,6 +996,27 @@ def _report(
                 now=window_end,
             )
         )
+        luna = None
+        luna_target = getattr(args, "luna_target", None)
+        if luna_target:
+            luna_store = LunaReportStore(database, report_date, luna_target)
+            existing = luna_store.result()
+            if existing is not None:
+                _print_report_result(existing, json_output)
+                return 0
+            if not args.luna_run_start:
+                raise ValueError("该日期和聊天目标没有现成日报，首次生成需要 --luna-run-start")
+            if report_date != _run_date(args, now=window_end):
+                raise ValueError("Luna 只能首次生成当天日报")
+            luna = LunaRun(args.luna_run_start, args.timezone, window_end)
+            luna_claimed = luna_store.claim_generation()
+            if not luna_claimed:
+                existing = luna_store.result()
+                if existing is None:
+                    raise ValueError("日报生成资格已变化，请再次查询")
+                _print_report_result(existing, json_output)
+                return 0
+
         creator_service = CreatorUpdatesService(
             database,
             timezone_name=args.timezone,
@@ -991,10 +1037,19 @@ def _report(
             database,
             profile,
         )
-        results = engine.recommend(
-            limit=args.limit,
-            record=False,
-        )
+        collection_status = _load_collection_status(paths) if luna is None else luna.report_status(paths, database)
+        if luna is None:
+            results = engine.recommend(limit=args.limit, record=False)
+        else:
+            for source in ("github", "rss"):
+                run = database.get_run(f"{source}:{report_date.isoformat()}")
+                collection_status[f"{source}_status"] = run["status"] if run else "not_run"
+            results = engine.recommend(
+                limit=args.limit, record=False, now=window_end,
+                candidate_filter=luna.news_filter(
+                    collection_status, collection_status["rss_status"] in {"success", "partial"},
+                ),
+            )
         rendered_results = renderer.select_rendered_items(
             results,
             total_limit=args.limit,
@@ -1003,27 +1058,26 @@ def _report(
             results,
             report_date=report_date,
             total_limit=args.limit,
-            collection_status=_load_collection_status(paths),
+            collection_status=collection_status,
             creator_updates=creator_updates,
             creator_status=creator_status,
         )
-        report_path = save_report(
-            paths,
-            markdown,
-            report_date,
-        )
-        qq_report_path = save_qq_report(
-            paths,
-            renderer.render_qq(
-                results,
-                report_date=report_date,
-                total_limit=args.limit,
-                collection_status=_load_collection_status(paths),
-                creator_updates=creator_updates,
-                creator_status=creator_status,
-            ),
-            report_date,
-        )
+        if luna_store is not None:
+            report_path = save_report(paths, markdown, report_date, report_dir=luna_store.report_dir(paths))
+        else:
+            report_path = save_report(paths, markdown, report_date)
+            qq_report_path = save_qq_report(
+                paths,
+                renderer.render_qq(
+                    results,
+                    report_date=report_date,
+                    total_limit=args.limit,
+                    collection_status=collection_status,
+                    creator_updates=creator_updates,
+                    creator_status=creator_status,
+                ),
+                report_date,
+            )
         creator_service.finalize(
             creator_result,
             report_saved=True,
@@ -1033,28 +1087,29 @@ def _report(
                 rendered_results,
                 report_date=report_date,
             )
-        if json_output:
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "command": "report",
-                        "report_date": report_date.isoformat(),
-                        "report_path": str(
-                            report_path.resolve()
-                        ),
-                        "qq_report_path": str(
-                            qq_report_path.resolve()
-                        ),
-                    },
-                    ensure_ascii=False,
-                )
+        payload = {
+            "ok": True,
+            "command": "report",
+            "report_date": report_date.isoformat(),
+            "report_path": str(report_path.resolve()),
+        }
+        if luna_store is not None:
+            payload.update(
+                search_status=collection_status.get("search_status", {}),
+                handoff_error=collection_status.get("handoff_error"),
+                creator_status=creator_status,
+                github_status=collection_status["github_status"],
+                rss_status=collection_status["rss_status"],
             )
+            luna_store.save(payload)
+            payload.update(delivery_status="ready", reused=False)
         else:
-            print(f"日报已保存：{report_path}")
-            print(f"QQ 阅读版已保存：{qq_report_path}")
+            payload["qq_report_path"] = str(qq_report_path.resolve())
+        _print_report_result(payload, json_output)
         return 0
     except Exception as error:
+        if luna_store is not None and luna_claimed and report_path is None:
+            luna_store.release_generation()
         if json_output:
             payload: dict[str, Any] = {
                 "ok": False,
@@ -1081,6 +1136,37 @@ def _report(
     finally:
         if database is not None:
             database.close()
+
+
+def _print_report_result(payload: dict[str, Any], json_output: bool) -> None:
+    """输出本次报告的实际路径，保留 Hermes 的 QQ 文件字段。"""
+    if json_output:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"日报已保存：{payload['report_path']}")
+        if payload.get("qq_report_path"):
+            print(f"QQ 阅读版已保存：{payload['qq_report_path']}")
+
+
+def _luna_delivery(args: argparse.Namespace) -> int:
+    """读取或更新本地投递状态，实际消息由 Luna 在私聊中发送。"""
+    _, database, _ = _runtime(args)
+    try:
+        store = LunaReportStore(database, args.report_date, args.luna_target)
+        result = store.transition(args.state) if args.state else store.result()
+        if result is None:
+            print(json.dumps({
+                "ok": False, "error_code": "LUNA_REPORT_NOT_FOUND",
+                "message": "该日报日期和聊天目标还没有生成记录",
+            }, ensure_ascii=False))
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except (ValueError, OSError) as error:
+        print(json.dumps({"ok": False, "message": str(error)}, ensure_ascii=False))
+        return 1
+    finally:
+        database.close()
 
 
 def _read_report(
@@ -1437,6 +1523,7 @@ def _add_creator_accounts(
     settings = load_project_settings()
     bilibili_client = BilibiliClient(
         cookie=settings.bilibili_cookie,
+        risk_controller=BilibiliRiskController(database=service.database),
     )
     youtube_client = YouTubeClient()
     results: list[dict[str, Any]] = []

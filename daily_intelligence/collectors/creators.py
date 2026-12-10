@@ -120,7 +120,8 @@ class _HttpClient:
                     425,
                     429,
                 } or error.code >= 500
-                if not retryable or attempt >= retries:
+                # Bilibili 的 Retry-After 交给持久冷却处理，避免通用重试提前发请求。
+                if not retryable or attempt >= retries or (response_headers is not None and retry_after):
                     raise CreatorHttpError(
                         f"HTTP {error.code} 请求失败: {url.split('?')[0]}",
                         status_code=error.code,
@@ -360,19 +361,16 @@ class BilibiliCollector:
                 uid,
                 page,
             )
-            records = _nested_list(
-                payload,
-                (
-                    "data",
-                    "list",
-                    "vlist",
-                ),
-            )
+            data = payload.get("data")
+            if not isinstance(data, dict) or not isinstance(data.get("list"), dict):
+                raise CreatorHttpError("Bilibili 投稿响应缺少列表")
+            records = data["list"].get("vlist")
+            if not isinstance(records, list):
+                raise CreatorHttpError("Bilibili 投稿列表结构无效")
             if not records:
                 if page > 1 and oldest > window.window_start:
                     raise CreatorCoverageGap(window, oldest, result)
                 break
-            data = payload.get("data") or {}
             page_meta = data.get("page") or {}
             try:
                 current_page = int(page_meta.get("pn") or page)
@@ -461,8 +459,12 @@ class BilibiliCollector:
                 uid,
                 offset,
             )
-            data = payload.get("data") or {}
-            records = data.get("items") or []
+            data = payload.get("data")
+            if not isinstance(data, dict) or "items" not in data:
+                raise CreatorHttpError("Bilibili 动态响应缺少列表")
+            records = data["items"]
+            if records is None:
+                records = []
             if not isinstance(records, list):
                 raise CreatorHttpError("Bilibili 动态列表结构无效")
             if not records:
@@ -902,25 +904,6 @@ def _account_value(
     if isinstance(account, dict):
         return str(account.get(key) or "").strip()
     return str(getattr(account, key, "") or "").strip()
-
-
-def _nested_list(
-    value: dict[str, Any],
-    path: Iterable[str],
-) -> list[dict[str, Any]]:
-    """安全读取嵌套列表结构。"""
-    current: Any = value
-    for key in path:
-        if not isinstance(current, dict):
-            return []
-        current = current.get(key)
-    if not isinstance(current, list):
-        return []
-    return [
-        item
-        for item in current
-        if isinstance(item, dict)
-    ]
 
 
 def _parse_platform_datetime(
