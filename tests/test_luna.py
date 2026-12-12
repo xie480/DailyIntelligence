@@ -135,6 +135,35 @@ class LunaCLITestCase(unittest.TestCase):
         self.assertEqual(other["delivery_status"], "ready")
 
 
+    def test_luna_report_excludes_bilibili_but_still_collects_youtube(self):
+        """即使数据库已有 B 站订阅，Luna 也不初始化采集器或展示栏目。"""
+        database = Database(self.paths.database_path)
+        self.addCleanup(database.close)
+        database.initialize()
+        manager = CreatorAccountService(database)
+        cursor = (NOW - timedelta(hours=4)).isoformat()
+        bilibili = manager.add_account("https://space.bilibili.com/123", "test:owner", created_at=cursor)
+        youtube = manager.add_account(
+            "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv", "test:owner", created_at=cursor,
+        )
+        database.ensure_creator_checkpoint(bilibili["id"], "dynamic", cursor)
+        database.mark_creator_checkpoint_success(bilibili["id"], "dynamic", cursor)
+        opener = SequenceOpener([FakeResponse(b'<feed xmlns="http://www.w3.org/2005/Atom"/>')])
+        with (
+            patch("daily_intelligence.collectors.creators.BilibiliClient", side_effect=AssertionError("Luna 不采集 B 站")) as bili,
+            patch("daily_intelligence.collectors.creators.YouTubeClient", return_value=YouTubeClient(opener=opener)),
+        ):
+            result = self.report("--luna-run-start", START)
+        bili.assert_not_called()
+        self.assertEqual(len(opener.requests), 1)
+        self.assertEqual(result["creator_status"]["status"], "success")
+        self.assertEqual(database.get_creator_checkpoint(youtube["id"], "video")["last_success_end"], NOW.isoformat())
+        self.assertEqual(database.get_creator_checkpoint(bilibili["id"], "dynamic")["last_success_end"], cursor)
+        markdown = Path(result["report_path"]).read_text(encoding="utf-8")
+        self.assertIn("YouTube", markdown)
+        self.assertNotIn("B站", markdown)
+        self.assertNotIn("bilibili", markdown.lower())
+
     def test_creator_outages_do_not_block_reports_or_advance_failed_cursors(self):
         """假 HTTP 与时钟覆盖降级、定向暂停、补采和分页断点。"""
         cursor = NOW - timedelta(hours=4)

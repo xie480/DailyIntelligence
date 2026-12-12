@@ -1017,9 +1017,12 @@ def _report(
                 _print_report_result(existing, json_output)
                 return 0
 
+        # Luna 不跟踪 B 站，但保留共享数据库中的订阅与历史记录。
+        include_bilibili = luna_store is None
         creator_service = CreatorUpdatesService(
             database,
             timezone_name=args.timezone,
+            include_bilibili=include_bilibili,
         )
         creator_result = creator_service.collect(
             window_end=window_end,
@@ -1061,6 +1064,7 @@ def _report(
             collection_status=collection_status,
             creator_updates=creator_updates,
             creator_status=creator_status,
+            include_bilibili=include_bilibili,
         )
         if luna_store is not None:
             report_path = save_report(paths, markdown, report_date, report_dir=luna_store.report_dir(paths))

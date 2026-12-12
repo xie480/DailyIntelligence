@@ -7,6 +7,8 @@ description: 为当前 ChatGPT 私聊生成、发送或重试 DailyIntelligence 
 
 使用已部署的 DailyIntelligence 仓库、独立数据目录、IANA 时区和当前私聊的稳定标识。每条 CLI 命令显式传入 `--data-dir` 和 `--timezone`。同一聊天和日期始终使用相同的 `--luna-target`。目标来自当前聊天或部署时绑定的唯一别名。缺少 CLI、存储或明确的聊天目标时，说明缺失的运行条件。
 
+创作者更新仅跟踪 YouTube。不搜索或采集 B 站视频和动态，也不在润色或投递时补入 B 站创作者栏目。
+
 ## 首次生成日报
 
 1. 用配置时区确定日报日期。调用 `luna-delivery --date DATE --luna-target TARGET` 查询有无现成报告。已有报告时直接进入投递步骤。仅当返回 `LUNA_REPORT_NOT_FOUND` 才进入首次生成。其他异常或显示生成中时，检查本地状态。

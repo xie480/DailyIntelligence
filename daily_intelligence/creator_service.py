@@ -385,11 +385,14 @@ class CreatorUpdatesService:
         bilibili_collector: Any | None = None,
         youtube_collector: Any | None = None,
         timezone_name: str = DEFAULT_TIMEZONE,
+        *,
+        include_bilibili: bool = True,
     ) -> None:
         """绑定数据库和可替换的平台采集器。"""
         self.database = database
         self.timezone_name = timezone_name
-        if bilibili_collector is None or youtube_collector is None:
+        self.include_bilibili = include_bilibili
+        if (include_bilibili and bilibili_collector is None) or youtube_collector is None:
             from .collectors.creators import (
                 BilibiliClient,
                 BilibiliCollector,
@@ -397,7 +400,7 @@ class CreatorUpdatesService:
                 YouTubeCollector,
             )
 
-            if bilibili_collector is None:
+            if include_bilibili and bilibili_collector is None:
                 bilibili_collector = BilibiliCollector(
                     BilibiliClient(
                         cookie=_bilibili_cookie(),
@@ -432,6 +435,8 @@ class CreatorUpdatesService:
         )
         outcomes: list[CreatorSourceOutcome] = []
         for account in accounts:
+            if not self.include_bilibili and account["platform"] == "bilibili":
+                continue
             for content_type in self._content_types(account):
                 outcome = self._collect_source(
                     account,

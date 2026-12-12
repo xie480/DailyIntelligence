@@ -111,6 +111,8 @@ class DailyReportRenderer:
         collection_status: dict[str, Any] | None = None,
         creator_updates: Iterable[dict[str, Any]] | None = None,
         creator_status: dict[str, Any] | None = None,
+        *,
+        include_bilibili: bool = True,
     ) -> str:
         """渲染摘要、项目、新闻、重点推荐和数据来源状态。"""
         current_date = report_date or date_in_timezone(
@@ -168,6 +170,7 @@ class DailyReportRenderer:
             self._render_creator_updates(
                 creator_updates or [],
                 creator_status or status.get("creator_updates") or {},
+                include_bilibili=include_bilibili,
             )
         )
         output.append("## 今日重点推荐")
@@ -506,14 +509,20 @@ class DailyReportRenderer:
         self,
         updates: Iterable[dict[str, Any]],
         status: dict[str, Any],
+        *,
+        include_bilibili: bool,
     ) -> list[str]:
-        """渲染 Bilibili 视频/动态和 YouTube 视频独立章节。"""
+        """按日报启用的平台渲染创作者更新。"""
+        sections = [
+            section for section in CREATOR_SECTION_DEFINITIONS
+            if include_bilibili or section[0] != "bilibili"
+        ]
         grouped: dict[tuple[str, str], list[dict[str, Any]]] = {
             (
                 platform,
                 content_type,
             ): []
-            for platform, content_type, _ in CREATOR_SECTION_DEFINITIONS
+            for platform, content_type, _ in sections
         }
         for update in updates:
             key = (
@@ -533,7 +542,7 @@ class DailyReportRenderer:
             )
             for failure in status.get("failures") or []
         }
-        for platform, content_type, title in CREATOR_SECTION_DEFINITIONS:
+        for platform, content_type, title in sections:
             values = sorted(
                 grouped[(platform, content_type)],
                 key=lambda value: str(

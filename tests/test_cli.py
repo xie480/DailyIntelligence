@@ -392,9 +392,10 @@ class CLITestCase(unittest.TestCase):
         class FakeCreatorService:
             """替代外部平台采集的日报集成桩。"""
 
-            def __init__(self, database: object, timezone_name: str) -> None:
+            def __init__(self, database: object, timezone_name: str, *, include_bilibili: bool) -> None:
                 """记录日报使用的业务时区。"""
                 captured["timezone"] = timezone_name
+                captured["include_bilibili"] = include_bilibili
 
             def collect(self, window_end: datetime, run_key: str) -> object:
                 """返回一个成功且带固定截止时间的结果。"""
@@ -459,6 +460,7 @@ class CLITestCase(unittest.TestCase):
         self.assertIn("Example Channel", report)
         self.assertIn("Example Channel", qq_report)
         self.assertEqual(captured["timezone"], "Asia/Shanghai")
+        self.assertTrue(captured["include_bilibili"])
         self.assertTrue(captured["finalized"])
 
     def test_report_json_returns_actual_report_and_qq_report_paths(self) -> None:
