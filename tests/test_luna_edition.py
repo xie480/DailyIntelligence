@@ -1,14 +1,13 @@
 """Luna 分池配额及编辑边界回归。"""
 
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 import json
 import unittest
 
 from daily_intelligence.config import RuntimePaths
 from daily_intelligence.database import Database
 from daily_intelligence.luna import LunaRun
-from daily_intelligence.luna_edition import select_edition
+from daily_intelligence.luna_edition import select_edition, render_edition, write_facts
 from daily_intelligence.models import Item
 from daily_intelligence.profile import InterestProfileStore
 from daily_intelligence.recommendations import RecommendationEngine
@@ -54,6 +53,18 @@ class EditionTests(unittest.TestCase):
         sections, rows = select_edition(self.engine, self.run_info, self.status)
         self.assertEqual(list(map(len, sections)), [10, 10, 0, 0])
         self.assertEqual(len({row["id"] for row in rows}), 20)
+        raw = write_facts(self.paths.data_dir, sections)
+        data = json.loads(raw.read_text(encoding="utf-8"))
+        edits = {item["edit_id"]: f"可以在本地试用这个工具，先拿现有任务核对效果。{item['title']}"
+                 for group in data.values() for item in group}
+        file = self.paths.data_dir / "edits.json"
+        file.write_text(json.dumps(edits), encoding="utf-8")
+        status = dict(github_status="success", rss_status="success", search_status={"ai":"success","agent":"empty"})
+        text, state = render_edition(NOW.date(), sections, status, {"status": "success"}, str(file))
+        self.assertEqual(state, "edited")
+        self.assertEqual(text.count("### ["), 20)
+        self.assertNotIn("还缺", text)
+        self.assertNotIn("匹配兴趣", text)
 
     def test_evidence_and_time(self):
         """同一 Release 的三条线索只占一个名额，旧稿单列，过期稿剔除。"""
@@ -68,3 +79,17 @@ class EditionTests(unittest.TestCase):
         self.status["collection_stats"]["reading_urls"] = [old["url"], expired["url"]]
         sections, _ = select_edition(self.engine, self.run_info, self.status)
         self.assertEqual(list(map(len, sections)), [0, 2, 1, 0])
+
+    def test_release_patch_grouping(self):
+        """相邻碎补丁合并，人工核实不同事件后可单列。"""
+        urls = []
+        for version in ("1.1.1", "1.1.2"):
+            item = self.add_news(f"工具更新 {version}")
+            release = f"https://github.com/team/tool/releases/tag/v{version}"
+            item["evidence_urls"] = [release]
+            urls.append(item["url"])
+        sections, _ = select_edition(self.engine, self.run_info, self.status)
+        self.assertEqual(len(sections[1]), 1)
+        self.status["collection_stats"]["events"] = dict(zip(urls, ("安装方式", "模型支持")))
+        sections, _ = select_edition(self.engine, self.run_info, self.status)
+        self.assertEqual(len(sections[1]), 2)

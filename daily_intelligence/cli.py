@@ -34,6 +34,7 @@ from .creator_service import (
 from .creator_urls import CreatorUrlError, parse_creator_url
 from .database import Database
 from .handoff import import_handoff, load_handoff
+from .luna_edition import collection_state, discovery, save_edition, select_edition, write_facts
 from .luna import DELIVERY_TRANSITIONS, LunaReportStore, LunaRun
 from .models import Item
 from .profile import InterestProfileStore
@@ -309,6 +310,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     report_parser.add_argument("--luna-run-start", help="Luna 本次运行开始时间（含时区）")
+    report_parser.add_argument("--luna-draft", action="store_true", help="预选并导出待核实线索，不投递")
+    report_parser.add_argument("--luna-edits", help="按事实摘要提交中文段落的 JSON 文件")
     report_parser.add_argument("--luna-target", help="当前 ChatGPT 私聊的稳定标识")
     delivery_parser = subparsers.add_parser("luna-delivery", help="查询或更新本地 Luna 日报投递状态")
     _add_runtime_overrides(delivery_parser)
@@ -472,6 +475,8 @@ def main(
     args = parser.parse_args(argv)
     luna_target = getattr(args, "luna_target", None)
     luna_start = getattr(args, "luna_run_start", None)
+    if (getattr(args, "luna_draft", False) or getattr(args, "luna_edits", None)) and not luna_target:
+        parser.error("Luna 编辑需要 --luna-target")
     if args.command == "luna-delivery" or luna_target is not None or luna_start is not None:
         if not args.data_dir or not args.timezone:
             parser.error("Luna 需要显式指定 --data-dir 和 --timezone")
@@ -1009,6 +1014,14 @@ def _report(
             if report_date != _run_date(args, now=window_end):
                 raise ValueError("Luna 只能首次生成当天日报")
             luna = LunaRun(args.luna_run_start, args.timezone, window_end)
+            collection_status = collection_state(luna, paths, database)
+            engine = RecommendationEngine(database, profile)
+            directory = luna_store.report_dir(paths) / report_date.isoformat()
+            sections, rendered_results = select_edition(engine, luna, collection_status)
+            if args.luna_draft:
+                draft = write_facts(directory, sections, discovery(database, luna))
+                print(json.dumps({"ok": True, "draft_path": str(draft.resolve())}))
+                return 0
             luna_claimed = luna_store.claim_generation()
             if not luna_claimed:
                 existing = luna_store.result()
@@ -1036,39 +1049,20 @@ def _report(
             event_count=len(creator_updates),
         )
         renderer = DailyReportRenderer()
-        engine = RecommendationEngine(
-            database,
-            profile,
-        )
-        collection_status = _load_collection_status(paths) if luna is None else luna.report_status(paths, database)
-        if luna is None:
-            results = engine.recommend(limit=args.limit, record=False)
-        else:
-            for source in ("github", "rss"):
-                run = database.get_run(f"{source}:{report_date.isoformat()}")
-                collection_status[f"{source}_status"] = run["status"] if run else "not_run"
-            results = engine.recommend(
-                limit=args.limit, record=False, now=window_end,
-                candidate_filter=luna.news_filter(
-                    collection_status, collection_status["rss_status"] in {"success", "partial"},
-                ),
-            )
-        rendered_results = renderer.select_rendered_items(
-            results,
-            total_limit=args.limit,
-        )
-        markdown = renderer.render(
-            results,
-            report_date=report_date,
-            total_limit=args.limit,
-            collection_status=collection_status,
-            creator_updates=creator_updates,
-            creator_status=creator_status,
-            include_bilibili=include_bilibili,
-        )
         if luna_store is not None:
-            report_path = save_report(paths, markdown, report_date, report_dir=luna_store.report_dir(paths))
+            report_path, edition = save_edition(
+                directory, report_date, sections, creator_updates, collection_status, creator_status, args.luna_edits,
+            )
         else:
+            engine = RecommendationEngine(database, profile)
+            collection_status = _load_collection_status(paths)
+            results = engine.recommend(limit=args.limit, record=False)
+            rendered_results = renderer.select_rendered_items(results, total_limit=args.limit)
+            markdown = renderer.render(
+                results, report_date=report_date, total_limit=args.limit,
+                collection_status=collection_status, creator_updates=creator_updates,
+                creator_status=creator_status, include_bilibili=include_bilibili,
+            )
             report_path = save_report(paths, markdown, report_date)
             qq_report_path = save_qq_report(
                 paths,
@@ -1098,6 +1092,7 @@ def _report(
             "report_path": str(report_path.resolve()),
         }
         if luna_store is not None:
+            payload.update(edition)
             payload.update(
                 search_status=collection_status.get("search_status", {}),
                 handoff_error=collection_status.get("handoff_error"),

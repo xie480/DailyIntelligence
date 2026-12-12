@@ -250,7 +250,11 @@ def import_handoff(
     candidates = (
         [*incoming_items, *existing_items] if validate_run else [*existing_items, *incoming_items]
     )
-    merged_items = deduplicate_items(candidates)
+    # 发布公告的标题可能只差版本号。Luna 保留不同原文，交给事件分组选稿。
+    if validate_run:
+        merged_items = deduplicate_items(candidates, similarity_threshold=None)
+    else:
+        merged_items = deduplicate_items(candidates)
     for item in merged_items:
         database.upsert_item(
             item,

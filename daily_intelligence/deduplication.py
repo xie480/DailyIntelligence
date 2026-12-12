@@ -141,7 +141,7 @@ def deduplicate_urls(
 
 def deduplicate_items(
     items: Iterable["Item"],
-    similarity_threshold: float = 0.86,
+    similarity_threshold: float | None = 0.86,
 ) -> list["Item"]:
     """合并 URL、指纹或标题相似的项目，并保留关联来源。"""
     result: list["Item"] = []
@@ -162,7 +162,7 @@ def deduplicate_items(
         duplicate_index = seen_urls.get(item_key)
         if duplicate_index is None:
             duplicate_index = seen_fingerprints.get(fingerprint_key)
-        if duplicate_index is None:
+        if duplicate_index is None and similarity_threshold is not None:
             duplicate_index = _find_similar_item(
                 result,
                 item,

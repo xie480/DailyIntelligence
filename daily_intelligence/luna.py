@@ -6,12 +6,12 @@ from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from .config import RuntimePaths
 from .database import Database
-from .deduplication import normalize_url
 from .handoff import HandoffValidationError, SEARCH_CATEGORIES, load_handoff
 
 
@@ -74,8 +74,11 @@ class LunaRun:
             raise HandoffValidationError("交接不属于本次 Luna 搜索或时间窗口无效")
         since = generated - timedelta(hours=NEWS_WINDOW_HOURS)
         reading = payload["collection_stats"].get("reading_urls", [])
-        if not isinstance(reading, list):
+        if not isinstance(reading, list) or not all(isinstance(url, str) for url in reading):
             raise HandoffValidationError("近期补读需要原文链接列表")
+        events = payload["collection_stats"].get("events", {})
+        if not isinstance(events, dict) or not all(isinstance(key, str) for key in events.values()):
+            raise HandoffValidationError("事件分组必须使用原文链接和事件名")
         categories_with_news: set[str] = set()
         for item in payload["news"]:
             published = _aware_time(item["published_at"])
@@ -85,6 +88,9 @@ class LunaRun:
             if (
                 status not in RESULT_STATUSES
                 or not item["source_verified"]
+                or any(not urlsplit(url).hostname or urlsplit(url).username is not None
+                       or any(char.isspace() for char in url)
+                       for url in [item["url"], *item["evidence_urls"]])
                 or not item["evidence_urls"]
                 or published is None
                 or not cutoff < published <= generated
@@ -107,7 +113,7 @@ class LunaRun:
         run = database.get_run(self.key)
         if run is None or run["status"] != "success":
             return {
-                "handoff_error": "本次 Luna 搜索没有可用交接",
+                "handoff_error": "本次 Luna 搜索没有可用交接" if run is None else "本次 Luna 交接导入失败",
                 "search_status": dict.fromkeys(SEARCH_CATEGORIES, "not_run"),
             }
         try:
@@ -117,32 +123,6 @@ class LunaRun:
                 "handoff_error": "本次 Luna 交接校验失败",
                 "search_status": dict.fromkeys(SEARCH_CATEGORIES, "not_run"),
             }
-
-    def news_filter(
-        self, handoff: dict[str, Any], rss_available: bool,
-    ) -> Callable[[dict[str, Any]], bool]:
-        """返回推荐候选过滤器，保留本次原文及窗口内有日期的 RSS 新闻。"""
-        current_urls = {normalize_url(item["url"]) for item in handoff.get("news", [])}
-        since = self.started_at - timedelta(hours=NEWS_WINDOW_HOURS)
-
-        def eligible(item: dict[str, Any]) -> bool:
-            """保持 GitHub 候选不变，拒绝旧闻和旧交接中的搜索新闻。"""
-            if item["item_type"] != "news":
-                return True
-            published = _aware_time(item.get("published_at"))
-            if published is None or not since < published <= self.now:
-                return False
-            if item["normalized_url"] in current_urls:
-                return True
-            metadata = item["metadata"]
-            collected = _aware_time(metadata.get("collected_at"))
-            return (
-                rss_available and metadata.get("has_publication_date") is True
-                and collected is not None
-                and collected.astimezone(self.zone).date() == self.now.astimezone(self.zone).date()
-            )
-
-        return eligible
 
 
 class LunaReportStore:
@@ -165,6 +145,9 @@ class LunaReportStore:
         payload = json.loads(row["payload"])
         if not Path(payload["report_path"]).is_file():
             raise ValueError("本次已生成的日报文件缺失，请核对存储，避免生成不同版本后重复投递")
+        if "report_sha256" in payload:
+            if sha256(Path(payload["report_path"]).read_bytes()).hexdigest() != payload["report_sha256"]:
+                raise ValueError("已保存的中文日报发生变化，不能复用")
         return {**payload, "delivery_status": row["state"], "reused": True}
 
     def claim_generation(self) -> bool:

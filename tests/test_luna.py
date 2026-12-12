@@ -81,6 +81,64 @@ class LunaCLITestCase(unittest.TestCase):
         code, out, _ = self.call_cli("luna-delivery", "--date", REPORT_DATE, "--luna-target", "chat:test", *args)
         return code, json.loads(out)
 
+    def test_luna_preview_and_reviewed_retry(self):
+        """预选不投递，审核后失败重试只读成稿，文件被修改时拒绝复用。"""
+        path = self.handoff("2026-12-10T11:00:00+08:00")
+        self.assertEqual(self.call_cli("import-handoff", "--file", str(path), "--luna-run-start", START)[0], 0)
+        draft = self.report("--luna-run-start", START, "--luna-draft")
+        self.assertNotEqual(self.delivery()[0], 0)
+        facts = json.loads(Path(draft["draft_path"]).read_text(encoding="utf-8"))
+        key = facts["AI 与 Agent 新闻"][0]["edit_id"]
+        edits = self.paths.data_dir / "edited.json"
+        body = "团队可以拿旧任务做对照，再决定是否切换当前模型。"
+        edits.write_text(json.dumps({key: body}), encoding="utf-8")
+        result = self.report("--luna-run-start", START, "--luna-edits", str(edits))
+        self.assertEqual(result["editorial_status"], "edited")
+        self.assertTrue(Path(result["raw_path"]).is_file())
+        saved = Path(result["report_path"])
+        self.assertIn(body, saved.read_text(encoding="utf-8"))
+        self.assertEqual(self.delivery("--state", "sending")[0], 0)
+        self.assertEqual(self.delivery("--state", "failed")[0], 0)
+        edits.write_text("{}", encoding="utf-8")
+        self.assertEqual(self.report("--luna-edits", str(edits))["report_sha256"], result["report_sha256"])
+        saved.write_text("被修改", encoding="utf-8")
+        self.assertNotEqual(self.delivery()[0], 0)
+
+    def test_luna_rate_limit_and_invalid_edit(self):
+        """限流与未运行分开报告，编辑添加无证据数字时保留底稿。"""
+        db = Database(self.paths.database_path)
+        db.initialize()
+        key = f"github:{REPORT_DATE}"
+        db.begin_run("github", key)
+        db.finish_run(key, "failed", "GitHub API secondary rate limit; private-detail")
+        db.close()
+        path = self.handoff("2026-12-10T11:00:00+08:00")
+        self.assertEqual(self.call_cli("import-handoff", "--file", str(path), "--luna-run-start", START)[0], 0)
+        draft = self.report("--luna-run-start", START, "--luna-draft")
+        facts = json.loads(Path(draft["draft_path"]).read_text(encoding="utf-8"))
+        item = facts["AI 与 Agent 新闻"][0]
+        path.write_text(json.dumps({item["edit_id"]: "全新的模型可以让工作效率提升 9999 倍。"}), encoding="utf-8")
+        result = self.report("--luna-run-start", START, "--luna-edits", str(path))
+        text = Path(result["report_path"]).read_text(encoding="utf-8")
+        self.assertEqual(result["editorial_status"], "failed")
+        for value in ("GitHub 限流", "RSS 未运行", "查无合格条目", "保留原稿", "还缺 9 条", item["summary"]):
+            self.assertIn(value, text)
+        self.assertNotIn("9999", text)
+        self.assertNotIn("private-detail", text)
+
+    def test_reading_requires_explicit_evidence_and_keeps_date(self):
+        """补读需明确提名，展示原始北京时间，不能抵扣当日缺口。"""
+        path = self.handoff("2026-12-10T11:00:00+08:00", published="2026-12-08T09:00:00+08:00")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["collection_stats"]["reading_urls"] = [data["news"][0]["url"]]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(self.call_cli("import-handoff", "--file", str(path), "--luna-run-start", START)[0], 0)
+        result = self.report("--luna-run-start", START)
+        text = Path(result["report_path"]).read_text(encoding="utf-8")
+        self.assertIn("## 近期补读", text)
+        self.assertIn("2026-12-08 09:00 北京时间", text)
+        self.assertIn("近 24 小时新闻收录 0 条，还缺 10 条", text)
+
     def test_stale_or_out_of_window_handoff_cannot_become_current_success(self):
         """旧 Hermes 交接和窗口外原文均不能出现在 Luna 日报。"""
         stale = self.handoff("2026-12-09T10:15:00+08:00")
