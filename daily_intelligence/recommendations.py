@@ -31,7 +31,7 @@ class RecommendationEngine:
 
     def recommend(
         self,
-        limit: int = 15,
+        limit: int | None = 15,
         item_type: str | None = None,
         now: datetime | None = None,
         record: bool = True,
@@ -52,7 +52,7 @@ class RecommendationEngine:
         recent_ids = self.database.recent_recommendation_ids(cutoff)
         candidates = self.database.list_items(
             item_type=item_type,
-            limit=500,
+            limit=500 if limit is not None else -1,
         )
         results: list[dict[str, Any]] = []
         for item in candidates:
@@ -95,6 +95,9 @@ class RecommendationEngine:
                 item.get("published_at") or "",
             )
         )
+        # Luna 需要在去重之后分配名额，普通推荐仍使用原来的候选上限。
+        if limit is None:
+            limit = len(results)
         selected = results[: max(0, limit)]
         self._reserve_exploration_slot(
             selected,

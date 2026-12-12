@@ -16,6 +16,7 @@ from .handoff import HandoffValidationError, SEARCH_CATEGORIES, load_handoff
 
 
 NEWS_WINDOW_HOURS = 24
+READING_HOURS = 72
 RESULT_STATUSES = frozenset({"success", "partial"})
 DELIVERY_TRANSITIONS = {
     "sending": ("ready", "failed"),
@@ -71,20 +72,24 @@ class LunaRun:
             or payload["collection_stats"].get("example_only")
         ):
             raise HandoffValidationError("交接不属于本次 Luna 搜索或时间窗口无效")
-        since = self.started_at - timedelta(hours=NEWS_WINDOW_HOURS)
+        since = generated - timedelta(hours=NEWS_WINDOW_HOURS)
+        reading = payload["collection_stats"].get("reading_urls", [])
+        if not isinstance(reading, list):
+            raise HandoffValidationError("近期补读需要原文链接列表")
         categories_with_news: set[str] = set()
         for item in payload["news"]:
             published = _aware_time(item["published_at"])
             event = _aware_time(item["event_at"]) if item["event_at"] else published
             status = payload["search_status"][item["category"]]
+            cutoff = generated - timedelta(hours=READING_HOURS) if item["url"] in reading else since
             if (
                 status not in RESULT_STATUSES
                 or not item["source_verified"]
                 or not item["evidence_urls"]
                 or published is None
-                or not since < published <= generated
+                or not cutoff < published <= generated
                 or event is None
-                or not since < event <= generated
+                or not cutoff < event <= generated
             ):
                 raise HandoffValidationError("新闻缺少本次搜索的原文证据或日期超出窗口")
             categories_with_news.add(item["category"])
