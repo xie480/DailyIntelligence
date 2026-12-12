@@ -154,7 +154,9 @@ python -m unittest discover -s tests -v
 
 ## Luna 使用方式
 
-用 [Luna Skill](skills/daily-intelligence-luna/SKILL.md) 核实新闻原文、导入本次 handoff，并读取 `report --json` 返回的 `report_path` 向当前 ChatGPT 私聊投递。部署时为 Luna 指定独立数据目录和时区。同日同聊天的投递重试复用已生成报告，发送结果由 Luna 单独确认。备份、暂停 B 站来源和生产切换见 [Luna 部署说明](deployment/LUNA_INSTALL.md)。
+按 [Luna Skill](skills/daily-intelligence-luna/SKILL.md) 先用 `--luna-draft` 找官方原文，核实后导入 handoff，再次预选并用 `--luna-edits` 提交审核过的中文段落。Luna 单独选取 10 个项目和合计 10 条 AI 与 Agent 新闻，补读和 YouTube 另列，证据不足时注明缺口。普通 `--limit` 仍用于 Hermes。
+
+`report --json` 的 `raw_path` 指向机器底稿，`report_path` 指向私聊展示并附送的中文阅读版。缺少或未通过编辑的段落会保留原稿并标记失败。部署时为 Luna 指定独立数据目录和时区。同日同聊天的投递重试复用已生成报告，发送结果由 Luna 单独确认。备份、暂停 B 站来源和生产切换见 [Luna 部署说明](deployment/LUNA_INSTALL.md)。
 
 ## Hermes 使用方式
 

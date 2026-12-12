@@ -125,7 +125,7 @@ Hermes 只把当前私聊上下文中的真实 sender ID 传给 CLI。授权表�
 
 ## Luna 入口与创作者降级
 
-Luna 和 Hermes 共享推荐引擎、日报渲染及 SQLite 数据模型。Luna 的搜索交接以带偏移的运行开始时间绑定到本次运行，使用独立交接文件。新闻候选在评分前校验首发时间、原文证据和搜索状态，RSS 补充旧闻退出 Luna 候选。Hermes 使用原来的交接与 QQ 阅读版命令。
+Luna 和 Hermes 共享推荐引擎及 SQLite 数据模型。Luna 由 luna_edition.py 分池选稿、校验中文段落并生成独立阅读版。Luna 的搜索交接以带偏移的运行开始时间绑定到本次运行，使用独立交接文件。新闻候选在评分前校验首发时间、原文证据和搜索状态，RSS 和 Release 只提供线索，核实并交接后方能入选。24 至 72 小时内有价值的原文需显式标记为补读。Hermes 使用原来的交接与 QQ 阅读版命令。
 
 SQLite v3 新增两张表。bilibili_cooldowns 存接口类别、UTC Unix 时间、状态码和连续失败数。到期后的探测由 SQLite 条件更新领取。luna_reports 以日期和聊天目标为主键，保存实际报告路径及投递状态，sending 也用条件更新领取。CLI 只登记投递状态，消息由 Luna 通过当前私聊交付。
 
