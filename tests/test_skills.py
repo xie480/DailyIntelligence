@@ -31,15 +31,13 @@ class SkillLayoutTestCase(unittest.TestCase):
             "name: daily-intelligence-local",
             text,
         )
-        self.assertIn(
-            "E:\\YilenaCode\\DailyIntelligence\\skills\\daily-intelligence-local",
-            text,
-        )
+        self.assertIn("共用同一套 Python 日报后端", text)
 
     def test_all_project_skills_remain_present(self) -> None:
         """重命名调度 Skill 时其他三个 Skill 应保持可用。"""
         root = Path(__file__).resolve().parents[1]
         for name in (
+            "daily-intelligence-gpt-dots",
             "daily-intelligence-local",
             "dailyintelligence-creators",
             "github-radar",
@@ -55,6 +53,22 @@ class SkillLayoutTestCase(unittest.TestCase):
                         / "SKILL.md"
                     ).is_file()
                 )
+
+    def test_gpt_dots_and_hermes_skills_share_the_same_report_engine(self) -> None:
+        """GPT DOTS 与 Hermes Skills 应声明共用一套日报底层流程。"""
+        root = Path(__file__).resolve().parents[1]
+        dots = (root / "skills" / "daily-intelligence-gpt-dots" / "SKILL.md").read_text(
+            encoding="utf-8",
+        )
+        hermes = (root / "skills" / "daily-intelligence-local" / "SKILL.md").read_text(
+            encoding="utf-8",
+        )
+        self.assertIn("共用同一套 Python 日报后端", dots)
+        self.assertIn("共用同一套 Python 日报后端", hermes)
+        self.assertIn("report.zh-CN.md", dots)
+        self.assertIn("report.zh-CN.md", hermes)
+        self.assertNotIn("space.bilibili.com", hermes)
+        self.assertNotIn("space.bilibili.com", dots)
 
     def test_workflow_documents_native_search_and_json_handoff(self) -> None:
         """Skill 文档应写明真实 Web 工具、交接命令和失败状态。"""
@@ -89,18 +103,16 @@ class SkillLayoutTestCase(unittest.TestCase):
             "web_extract",
             "import-handoff",
             "search_status",
-            "QQ 主动推送",
             "qq_report_path",
             "read-report",
-            "完整日报正文",
-            "不重新生成",
-            "日报发送完成",
-            "发送失败",
-            "语义润色",
-            "不能直接转发 Markdown 原文",
-            "手机可读的纯文本",
-            "保留日报日期",
-            "不能截断正文",
+            "report.raw.json",
+            "report.zh-CN.md",
+            "10 个不同 GitHub 项目",
+            "AI/Agent 合计 10 条新闻",
+            "24 至 72 小时",
+            "当前 Hermes 对话",
+            "未运行",
+            "采集失败",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(
@@ -122,11 +134,11 @@ class SkillLayoutTestCase(unittest.TestCase):
             encoding="utf-8",
         )
         for phrase in (
-            "不得直接发送 `.qq.md`",
-            "URL 必须逐字保留",
-            "必须保持的内容",
-            "不含三反引号",
-            "日报发送完成",
+            "edit_id",
+            "原始发布日期",
+            "Star 增量",
+            "不得添加新数字",
+            "原文链接",
         ):
             with self.subTest(polishing_phrase=phrase):
                 self.assertIn(
@@ -184,20 +196,16 @@ class SkillLayoutTestCase(unittest.TestCase):
             "metadata:",
             "hermes:",
             "terminal",
-            "space.bilibili.com",
             "youtube.com/@",
             "/channel/UC",
             "CREATOR_ALREADY_EXISTS",
             "CREATOR_UNAUTHORIZED",
             "删除前必须确认",
-            "不负责实际采集视频和动态",
-            "不负责生成日报",
-            "不负责启动后台监控服务",
-            "不负责创建 Cron 任务",
-            "不负责修改 DailyIntelligence 的采集时间窗口",
-            "不修改 Hermes Profile",
-            "不将账号数据写入 Hermes Memory",
-            "不虚报操作成功",
+            "只管理 YouTube 频道订阅",
+            "不创建后台监控、Cron 或即时通知",
+            "不把用户正文拼接成 Shell 命令",
+            "不读取或写入 Hermes Memory",
+            "不得反馈成功",
             "sender ID",
             "owner-key",
         ):
@@ -235,7 +243,7 @@ class SkillLayoutTestCase(unittest.TestCase):
                 "add",
                 "--owner-key",
                 "qq:sender",
-                "https://space.bilibili.com/123456",
+                "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
             ],
             [
                 "--data-dir",
@@ -252,8 +260,8 @@ class SkillLayoutTestCase(unittest.TestCase):
                 "creator",
                 "--json",
                 "remove",
-                "bilibili",
-                "123456",
+                "youtube",
+                "UCabcdefghijklmnopqrstuv",
                 "--owner-key",
                 "qq:sender",
             ],
@@ -285,9 +293,9 @@ class SkillLayoutTestCase(unittest.TestCase):
                 "creator",
                 "--json",
                 "configure",
-                "bilibili",
-                "123456",
-                "--no-dynamics",
+                "youtube",
+                "UCabcdefghijklmnopqrstuv",
+                "--no-videos",
                 "--owner-key",
                 "qq:sender",
             ],
