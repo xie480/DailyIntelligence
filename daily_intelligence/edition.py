@@ -1,16 +1,17 @@
-"""Luna 独立选稿，编辑只提交与事实摘要绑定的中文段落。"""
+"""GPT Dots 与 Hermes 共用的日报选稿，编辑只提交与事实摘要绑定的中文段落。"""
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from .deduplication import normalize_url
-from .luna import LunaRun, NEWS_WINDOW_HOURS, READING_HOURS, _aware_time
+from .report_state import ReportRun, NEWS_WINDOW_HOURS, READING_HOURS, _aware_time, _date_only
 from .recommendations import RecommendationEngine
 from .report import _save_markdown
 
@@ -26,7 +27,7 @@ RELEASE = re.compile(r"github\.com/([^/]+/[^/]+)/releases/tag/([^?#]+)", re.I)
 BLOCKED = re.compile(r"bilibili|b23\.tv|B\s*站", re.I)
 
 
-def _project(item: dict, run: LunaRun) -> dict | None:
+def _project(item: dict, run: ReportRun) -> dict | None:
     """按发布、推送或低星证据给仓库标注入选原因，无依据时排除。"""
     meta = item["metadata"]
     release = meta.get("latest_release") or {}
@@ -69,13 +70,44 @@ def _event_keys(news: dict, events: dict) -> set[str]:
     return keys
 
 
-def select_edition(engine: RecommendationEngine, run: LunaRun, status: dict) -> tuple[list, list]:
+def _verified_news_source(news: dict) -> bool:
+    """只保留已核实且原文和证据链接均为安全网页地址的新闻。"""
+    if news.get("source_verified") is not True or not news.get("evidence_urls"):
+        return False
+    for url in [news.get("url"), *news["evidence_urls"]]:
+        if not isinstance(url, str) or any(char.isspace() for char in url):
+            return False
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme.casefold() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return False
+    return True
+
+
+def _within_reading_window(
+    value: str | None,
+    stamp: datetime | None,
+    run: ReportRun,
+) -> bool:
+    """校验精确时间或仅有日期的补读证据是否仍在 72 小时内。"""
+    if stamp is not None:
+        return run.now - timedelta(hours=READING_HOURS) < stamp <= run.now
+    original_day = _date_only(value)
+    today = run.now.astimezone(run.zone).date()
+    return original_day is not None and today - timedelta(days=2) <= original_day <= today
+
+
+def select_edition(engine: RecommendationEngine, run: ReportRun, status: dict) -> tuple[list, list]:
     """分别评分后按仓库和事件去重，返回四栏事实及应写入推荐历史的行。"""
     sections = [[] for _ in SECTIONS]
     selected = []
     stats = status.get("collection_stats", {})
     verified = {normalize_url(n["url"]): n for n in status.get("news", [])
-                if n["category"] in {"ai", "agent"}}
+                if n["category"] in {"ai", "agent"} and _verified_news_source(n)}
     repositories = set()
     events = set()
     candidates = []
@@ -102,16 +134,29 @@ def select_edition(engine: RecommendationEngine, run: LunaRun, status: dict) -> 
                 continue
             news = verified[row["normalized_url"]]
             # 编辑期间跨过窗口的稿件也不能冒充当天新闻。
-            earliest = min(_aware_time(news[key] or news["published_at"])
-                           for key in ("published_at", "event_at"))
-            age = run.now - earliest
-            if age > timedelta(hours=READING_HOURS):
-                continue
-            section = 1
-            if age >= timedelta(hours=NEWS_WINDOW_HOURS):
+            source_values = [news.get("published_at"), news.get("event_at") or news.get("published_at")]
+            source_times = [_aware_time(value) for value in source_values]
+            if any(stamp is None for stamp in source_times):
                 if news["url"] not in stats.get("reading_urls", []):
                     continue
+                if not all(
+                    _within_reading_window(value, stamp, run)
+                    for value, stamp in zip(source_values, source_times)
+                ):
+                    continue
                 section = 2
+            else:
+                earliest = min(source_times)
+                if earliest > run.now:
+                    continue
+                age = run.now - earliest
+                if age > timedelta(hours=READING_HOURS):
+                    continue
+                section = 1
+                if age >= timedelta(hours=NEWS_WINDOW_HOURS):
+                    if news["url"] not in stats.get("reading_urls", []):
+                        continue
+                    section = 2
             release = RELEASE.search(news["url"])
             facts = dict(news, version=release[2] if release else None)
             candidates.append((section, row, facts, _event_keys(news, stats.get("events", {}))))
@@ -145,7 +190,7 @@ STATUS = {
 }
 
 
-def collection_state(run: LunaRun, paths, database) -> dict:
+def collection_state(run: ReportRun, paths, database) -> dict:
     """汇总当日采集结果，只向读者暴露失败类型。"""
     state = run.report_status(paths, database)
     day = run.now.astimezone(run.zone).date()
@@ -159,8 +204,8 @@ def collection_state(run: LunaRun, paths, database) -> dict:
     return state
 
 
-def discovery(database, run: LunaRun) -> list:
-    """从 SQLite 提取窗口内的 RSS 与 Release 线索，供 Luna 打开核实。"""
+def discovery(database, run: ReportRun) -> list:
+    """从 SQLite 提取窗口内的 RSS 与 Release 线索，供 GPT Dots 打开核实。"""
     leads = {}
     for row in database.list_items(limit=-1):
         meta = row["metadata"]
@@ -196,7 +241,7 @@ def write_facts(directory: Path, sections: list, leads: list | None = None) -> P
 
 
 def _read_edits(path: str | None) -> dict:
-    """读取 Luna 的中文字段，文件不可用时由正文标明编辑失败。"""
+    """读取 中文编辑字段，文件不可用时由正文标明编辑失败。"""
     if not path:
         return {}
     try:
@@ -242,7 +287,7 @@ def render_edition(day, sections: list, status: dict, creator: dict, path: str |
                 original = re.sub(r"[\r\n<>\[\]]", " ", facts["summary"])
                 body = "【中文编辑未通过，保留原稿】" + (original or "请查看原文。")
             paragraphs[_digest(facts)] = body
-    lines = [f"# Luna 日报 · {day}", "", "## 今天先看", ""]
+    lines = [f"# GPT DOTS 日报 · {day}", "", "## 今天先看", ""]
     projects, news, reading, videos = sections
     focus = news[:1] + projects[:1] + news[1:] + projects[1:] + reading
     for facts in focus[:3]:
@@ -264,6 +309,8 @@ def render_edition(day, sections: list, status: dict, creator: dict, path: str |
                 info.append(facts.get("version"))
             if stamp:
                 info.append(stamp.astimezone(BEIJING).strftime("%Y-%m-%d %H:%M 北京时间"))
+            elif (original_day := _date_only(facts.get("published_at"))) is not None:
+                info.append(f"原始发布日期 {original_day.isoformat()}（来源未提供时分）")
             if facts.get("historical_backfill"):
                 info.append("历史补采")
             lines.extend(["### " + _link(facts), "", " · ".join(filter(None, info)), ""])
@@ -298,5 +345,7 @@ def save_edition(directory: Path, day, sections, updates, status, creator, edits
     raw = write_facts(directory, sections)
     markdown, state = render_edition(day, sections, status, creator, edits)
     report = _save_markdown(directory, directory / "report.zh-CN.md", markdown)
+    qq_report = _save_markdown(directory, directory / "report.qq.md", markdown)
     return report, dict(raw_path=str(raw.resolve()), editorial_status=state,
-                        report_sha256=sha256(report.read_bytes()).hexdigest())
+                        report_sha256=sha256(report.read_bytes()).hexdigest(),
+                        qq_report_path=str(qq_report.resolve()))

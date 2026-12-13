@@ -13,18 +13,8 @@ ITEM_TYPES = frozenset(
     }
 )
 
-CREATOR_PLATFORMS = frozenset(
-    {
-        "bilibili",
-        "youtube",
-    }
-)
-CREATOR_CONTENT_TYPES = frozenset(
-    {
-        "video",
-        "dynamic",
-    }
-)
+CREATOR_PLATFORMS = frozenset({"youtube"})
+CREATOR_CONTENT_TYPES = frozenset({"video"})
 
 
 @dataclass(slots=True)
@@ -72,7 +62,7 @@ class Item:
 
 @dataclass(slots=True)
 class CreatorAccount:
-    """创作者监控账号模型，供账号管理和采集编排复用。"""
+    """YouTube 视频订阅模型，供账号管理和采集编排复用。"""
 
     platform: str
     account_key: str
@@ -80,7 +70,6 @@ class CreatorAccount:
     profile_url: str
     owner_key: str
     monitor_videos: bool = True
-    monitor_dynamics: bool = False
     status: str = "active"
     created_at: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -106,13 +95,9 @@ class CreatorAccount:
             "paused",
         }:
             raise ValueError("创作者账号状态必须是 active 或 paused")
-        if self.platform == "youtube" and self.monitor_dynamics:
-            raise ValueError("YouTube 只支持视频监控")
-
-
 @dataclass(slots=True)
 class CreatorUpdate:
-    """统一表示 Bilibili 或 YouTube 的单条创作者更新事件。"""
+    """统一表示单条 YouTube 视频更新事件。"""
 
     platform: str
     content_type: str

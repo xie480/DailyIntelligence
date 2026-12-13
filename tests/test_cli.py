@@ -7,6 +7,7 @@ import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -42,6 +43,22 @@ class CLITestCase(unittest.TestCase):
 
     def tearDown(self) -> None:
         """保留清理钩子，目录由 TemporaryDirectory 自动删除。"""
+
+    def _report_path(
+        self,
+        report_date: str,
+        target: str = "hermes:default",
+    ) -> Path:
+        """按日期和稳定目标计算共享日报的阅读版路径。"""
+        target_hash = sha256(target.encode("utf-8")).hexdigest()
+        return (
+            self.runtime_dir
+            / "reports"
+            / "gpt-dots"
+            / target_hash
+            / report_date
+            / "report.zh-CN.md"
+        )
 
     def _run_creator_json(
         self,
@@ -129,7 +146,7 @@ class CLITestCase(unittest.TestCase):
                         "qq:owner",
                         "--display-name",
                         "测试 UP 主",
-                        "https://space.bilibili.com/123456",
+                        "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
                     ]
                 ),
                 0,
@@ -148,7 +165,7 @@ class CLITestCase(unittest.TestCase):
                     ),
                     0,
                 )
-            self.assertIn("123456", output.getvalue())
+            self.assertIn("UCabcdefghijklmnopqrstuv", output.getvalue())
 
     def test_creator_cli_bootstraps_first_sender_without_environment_keys(self) -> None:
         """首次私聊 sender 可在没有授权环境变量时直接登记账号。"""
@@ -174,7 +191,7 @@ class CLITestCase(unittest.TestCase):
                         "qq:first-sender",
                         "--display-name",
                         "首个私聊用户",
-                        "https://space.bilibili.com/654321",
+                        "https://www.youtube.com/channel/UCzzzzzzzzzzzzzzzzzzzzzz",
                     ]
                 ),
                 0,
@@ -199,7 +216,7 @@ class CLITestCase(unittest.TestCase):
                 "add",
                 "--display-name",
                 "测试 UP 主",
-                "https://space.bilibili.com/123456",
+                "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
             ],
         )
 
@@ -208,7 +225,7 @@ class CLITestCase(unittest.TestCase):
         self.assertEqual(add_payload["action"], "add_creator")
         self.assertEqual(
             add_payload["creator"]["account_key"],
-            "123456",
+            "UCabcdefghijklmnopqrstuv",
         )
         list_code, list_payload, _ = self._run_creator_json(
             "qq:owner",
@@ -223,7 +240,7 @@ class CLITestCase(unittest.TestCase):
         self.assertEqual(list_payload["action"], "list_creators")
         self.assertEqual(
             list_payload["creators"][0]["profile_url"],
-            "https://space.bilibili.com/123456",
+            "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
         )
 
     def test_creator_json_mutations_return_actual_account_state(self) -> None:
@@ -235,7 +252,7 @@ class CLITestCase(unittest.TestCase):
                 "add",
                 "--display-name",
                 "测试 UP 主",
-                "https://space.bilibili.com/123456",
+                "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
             ],
         )
         self.assertEqual(add_code, 0)
@@ -245,8 +262,8 @@ class CLITestCase(unittest.TestCase):
             [
                 "pause",
                 "--json",
-                "bilibili",
-                "123456",
+                "youtube",
+                "UCabcdefghijklmnopqrstuv",
             ],
         )
         self.assertEqual(pause_code, 0)
@@ -261,8 +278,8 @@ class CLITestCase(unittest.TestCase):
             [
                 "resume",
                 "--json",
-                "bilibili",
-                "123456",
+                "youtube",
+                "UCabcdefghijklmnopqrstuv",
             ],
         )
         self.assertEqual(resume_code, 0)
@@ -277,9 +294,9 @@ class CLITestCase(unittest.TestCase):
             [
                 "configure",
                 "--json",
-                "bilibili",
-                "123456",
-                "--no-dynamics",
+                "youtube",
+                "UCabcdefghijklmnopqrstuv",
+                "--no-videos",
             ],
         )
         self.assertEqual(configure_code, 0)
@@ -287,24 +304,22 @@ class CLITestCase(unittest.TestCase):
             configure_payload["action"],
             "update_creator_monitoring",
         )
-        self.assertFalse(
-            configure_payload["creator"]["monitor_dynamics"]
-        )
+        self.assertFalse(configure_payload["creator"]["monitor_videos"])
 
         remove_code, remove_payload, _ = self._run_creator_json(
             "qq:owner",
             [
                 "remove",
                 "--json",
-                "bilibili",
-                "123456",
+                "youtube",
+                "UCabcdefghijklmnopqrstuv",
             ],
         )
         self.assertEqual(remove_code, 0)
         self.assertEqual(remove_payload["action"], "remove_creator")
         self.assertEqual(
             remove_payload["removed"]["account_key"],
-            "123456",
+            "UCabcdefghijklmnopqrstuv",
         )
 
     def test_creator_json_reports_duplicate_without_success(self) -> None:
@@ -314,7 +329,7 @@ class CLITestCase(unittest.TestCase):
             "add",
             "--display-name",
             "测试 UP 主",
-            "https://space.bilibili.com/123456",
+            "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
         ]
         first_code, _, _ = self._run_creator_json(
             "qq:owner",
@@ -342,7 +357,7 @@ class CLITestCase(unittest.TestCase):
                 "add",
                 "--display-name",
                 "测试 UP 主",
-                "https://space.bilibili.com/123456",
+                "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
             ],
         )
         self.assertEqual(add_code, 0)
@@ -374,7 +389,7 @@ class CLITestCase(unittest.TestCase):
                     "add",
                     "--display-name",
                     "测试 UP 主",
-                    "https://space.bilibili.com/123456",
+                    "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
                 ],
             )
 
@@ -392,10 +407,9 @@ class CLITestCase(unittest.TestCase):
         class FakeCreatorService:
             """替代外部平台采集的日报集成桩。"""
 
-            def __init__(self, database: object, timezone_name: str, *, include_bilibili: bool) -> None:
+            def __init__(self, database: object, timezone_name: str) -> None:
                 """记录日报使用的业务时区。"""
                 captured["timezone"] = timezone_name
-                captured["include_bilibili"] = include_bilibili
 
             def collect(self, window_end: datetime, run_key: str) -> object:
                 """返回一个成功且带固定截止时间的结果。"""
@@ -425,42 +439,30 @@ class CLITestCase(unittest.TestCase):
                 """记录报告保存后的最终化动作。"""
                 captured["finalized"] = report_saved
 
+        output = io.StringIO()
         with patch(
             "daily_intelligence.cli.CreatorUpdatesService",
             FakeCreatorService,
-        ):
-            self.assertEqual(
-                main(
-                    [
-                        "--data-dir",
-                        str(self.runtime_dir),
-                        "report",
-                        "--date",
-                        "2026-11-22",
-                        "--no-record",
-                    ]
-                ),
-                0,
+        ), redirect_stdout(output):
+            exit_code = main(
+                [
+                    "--data-dir",
+                    str(self.runtime_dir),
+                    "report",
+                    "--date",
+                    "2026-11-22",
+                    "--no-record",
+                    "--json",
+                ]
             )
 
-        report = (
-            self.runtime_dir
-            / "reports"
-            / "2026-11-22.md"
-        ).read_text(
-            encoding="utf-8"
-        )
-        qq_report = (
-            self.runtime_dir
-            / "reports"
-            / "2026-11-22.qq.md"
-        ).read_text(
-            encoding="utf-8"
-        )
+        self.assertEqual(exit_code, 0)
+        payload = json.loads(output.getvalue())
+        report = Path(payload["report_path"]).read_text(encoding="utf-8")
+        qq_report = Path(payload["qq_report_path"]).read_text(encoding="utf-8")
         self.assertIn("Example Channel", report)
         self.assertIn("Example Channel", qq_report)
         self.assertEqual(captured["timezone"], "Asia/Shanghai")
-        self.assertTrue(captured["include_bilibili"])
         self.assertTrue(captured["finalized"])
 
     def test_report_json_returns_actual_report_and_qq_report_paths(self) -> None:
@@ -557,7 +559,7 @@ class CLITestCase(unittest.TestCase):
         report_path = self.runtime_dir / "2026-11-22.qq.md"
         content = (
             "# 每日技术情报 - 2026-11-22\n\n"
-            "## B站与 YouTube\n\n"
+            "## YouTube\n\n"
             "保留中文、Markdown、partial 和原始链接。\n"
             "[原文](https://example.com/source)\n"
         )
@@ -658,7 +660,7 @@ class CLITestCase(unittest.TestCase):
         """日报保存失败时应返回失败 JSON，不尝试读取或宣称已发送。"""
         output = io.StringIO()
         with patch(
-            "daily_intelligence.cli.save_qq_report",
+            "daily_intelligence.cli.save_edition",
             side_effect=OSError("disk full"),
         ):
             with redirect_stdout(output):
@@ -754,11 +756,7 @@ class CLITestCase(unittest.TestCase):
             0,
         )
         self.assertTrue(
-            (
-                self.runtime_dir
-                / "reports"
-                / "2026-11-21.md"
-            ).is_file()
+            self._report_path("2026-11-21").is_file()
         )
 
     def test_query_command_records_only_structured_topic_signal(self) -> None:
@@ -1024,7 +1022,7 @@ class CLITestCase(unittest.TestCase):
         database.close()
 
         with patch(
-            "daily_intelligence.cli.save_report",
+            "daily_intelligence.cli.save_edition",
             side_effect=OSError("disk full"),
         ):
             self.assertEqual(
@@ -1051,8 +1049,8 @@ class CLITestCase(unittest.TestCase):
         )
         database.close()
 
-    def test_report_record_failure_can_retry_after_file_exists(self) -> None:
-        """日报已落盘但历史写入失败时，重试应补齐且不重复。"""
+    def test_report_reuses_saved_edition_after_recommendation_history_failure(self) -> None:
+        """推荐历史写入失败后，重试应复用已落盘的同一版日报。"""
         paths = RuntimePaths.from_data_dir(self.runtime_dir)
         paths.ensure()
         database = Database(paths.database_path)
@@ -1089,27 +1087,34 @@ class CLITestCase(unittest.TestCase):
                 ),
                 1,
             )
-        report_path = (
-            self.runtime_dir
-            / "reports"
-            / "2026-11-23.md"
-        )
+        report_path = self._report_path("2026-11-23")
         self.assertTrue(
             report_path.is_file(),
         )
+        first_report = report_path.read_bytes()
 
-        self.assertEqual(
-            main(
-                [
-                    "--data-dir",
-                    str(self.runtime_dir),
-                    "report",
-                    "--date",
-                    "2026-11-23",
-                ]
-            ),
-            0,
-        )
+        output = io.StringIO()
+        with patch(
+            "daily_intelligence.cli.select_edition",
+            side_effect=AssertionError("重试不能重新选稿"),
+        ), redirect_stdout(output):
+            self.assertEqual(
+                main(
+                    [
+                        "--data-dir",
+                        str(self.runtime_dir),
+                        "report",
+                        "--date",
+                        "2026-11-23",
+                        "--json",
+                    ]
+                ),
+                0,
+            )
+        retry_payload = json.loads(output.getvalue())
+        self.assertTrue(retry_payload["reused"])
+        self.assertEqual(report_path.read_bytes(), first_report)
+
         database = Database(paths.database_path)
         database.initialize()
         self.assertEqual(
@@ -1119,7 +1124,7 @@ class CLITestCase(unittest.TestCase):
                     limit=100,
                 )
             ),
-            1,
+            0,
         )
         database.close()
 
@@ -1165,11 +1170,7 @@ class CLITestCase(unittest.TestCase):
             main(common + report_arguments),
             0,
         )
-        report_path = (
-            self.runtime_dir
-            / "reports"
-            / "2026-11-22.md"
-        )
+        report_path = self._report_path("2026-11-22")
         first_report = report_path.read_text(encoding="utf-8")
         database = Database(paths.database_path)
         database.initialize()
@@ -1244,11 +1245,7 @@ class CLITestCase(unittest.TestCase):
             ),
             0,
         )
-        report_path = (
-            self.runtime_dir
-            / "reports"
-            / "2026-11-22.md"
-        )
+        report_path = self._report_path("2026-11-22")
         report = report_path.read_text(encoding="utf-8")
         database = Database(paths.database_path)
         database.initialize()

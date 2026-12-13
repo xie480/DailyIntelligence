@@ -1,4 +1,4 @@
-"""Luna 每次运行的交接校验和本地投递状态，不接入聊天 API。"""
+"""日报每次运行的交接校验和本地投递状态，不接入聊天 API。"""
 
 from __future__ import annotations
 
@@ -37,41 +37,70 @@ def _aware_time(value: Any) -> datetime | None:
     return parsed if parsed.utcoffset() is not None else None
 
 
-class LunaRun:
-    """以启动时间标识单次搜索，约束时区与新闻窗口。"""
+def _date_only(value: Any) -> date | None:
+    """解析来源只提供的 YYYY-MM-DD 发布日期，不推测具体时分。"""
+    if not isinstance(value, str) or len(value) != 10:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
 
-    def __init__(self, started: str, timezone_name: str, now: datetime) -> None:
-        """校验运行标识属于指定时区下的当天，且该运行已经开始。"""
+
+class ReportRun:
+    """以启动时间隔离可选的单次搜索，并约束日报使用的时间窗口。"""
+
+    def __init__(self, started: str | None, timezone_name: str, now: datetime) -> None:
+        """校验运行标识；未提供时读取通用 Hermes handoff。"""
         self.timezone_name = timezone_name
         self.zone = ZoneInfo(timezone_name)
+        self.started = started
+        self.now = now
+        if started is None:
+            self.started_at = now
+            self.key = None
+            return
         timestamp = _aware_time(started)
         if (
             timestamp is None or timestamp > now
             or timestamp.astimezone(self.zone).date() != now.astimezone(self.zone).date()
         ):
-            raise HandoffValidationError("Luna 运行开始时间必须带时区，且属于今天并早于或等于当前时间")
-        self.started = started
+            raise HandoffValidationError("日报运行开始时间必须带时区，且属于今天并早于或等于当前时间")
         self.started_at = timestamp
-        self.now = now
-        self.key = f"luna-web-search:{started}"
+        self.key = f"report-web-search:{started}"
 
     def handoff_path(self, paths: RuntimePaths) -> Path:
-        """按运行保留通过校验的交接，隔离 Hermes 和其他运行。"""
+        """按运行保留交接；兼容未绑定单次运行的 Hermes 通用 handoff。"""
+        if self.started is None:
+            return paths.handoff_path
         key = sha256(self.started.encode("utf-8")).hexdigest()
-        return paths.config_dir / "luna-handoffs" / f"{key}.json"
+        return paths.config_dir / "report-handoffs" / f"{key}.json"
 
     def validate(self, payload: dict[str, Any]) -> dict[str, Any]:
         """校验本次搜索的身份、状态和新闻原文日期，返回可导入的交接。"""
         generated = _aware_time(payload["generated_at"])
+        if self.started is None:
+            if (
+                generated is None
+                or generated > self.now
+                or payload["timezone"] != self.timezone_name
+                or payload["window_hours"] != NEWS_WINDOW_HOURS
+                or payload["collection_stats"].get("example_only")
+            ):
+                raise HandoffValidationError("交接时间或日报窗口无效")
+            return payload
         if (
-            payload["collection_stats"].get("luna_run_started_at") != self.started
+            payload["collection_stats"].get("report_run_started_at")
+            != self.started
+            and payload["collection_stats"].get("luna_run_started_at")
+            != self.started
             or generated is None
             or not self.started_at <= generated <= self.now
             or payload["timezone"] != self.timezone_name
             or payload["window_hours"] != NEWS_WINDOW_HOURS
             or payload["collection_stats"].get("example_only")
         ):
-            raise HandoffValidationError("交接不属于本次 Luna 搜索或时间窗口无效")
+            raise HandoffValidationError("交接不属于本次搜索或时间窗口无效")
         since = generated - timedelta(hours=NEWS_WINDOW_HOURS)
         reading = payload["collection_stats"].get("reading_urls", [])
         if not isinstance(reading, list) or not all(isinstance(url, str) for url in reading):
@@ -82,9 +111,36 @@ class LunaRun:
         categories_with_news: set[str] = set()
         for item in payload["news"]:
             published = _aware_time(item["published_at"])
-            event = _aware_time(item["event_at"]) if item["event_at"] else published
+            event_value = item["event_at"] or item["published_at"]
+            event = _aware_time(event_value)
             status = payload["search_status"][item["category"]]
-            cutoff = generated - timedelta(hours=READING_HOURS) if item["url"] in reading else since
+            is_reading = item["url"] in reading
+            cutoff = generated - timedelta(hours=READING_HOURS) if is_reading else since
+            has_date_only = published is None or event is None
+            if has_date_only:
+                current_day = generated.astimezone(self.zone).date()
+                oldest_reading_day = current_day - timedelta(days=2)
+                date_only_valid = (
+                    is_reading
+                    and all(
+                        stamp is not None
+                        or (
+                            (day := _date_only(value)) is not None
+                            and oldest_reading_day <= day <= current_day
+                        )
+                        for value, stamp in zip(
+                            (item["published_at"], event_value),
+                            (published, event),
+                        )
+                    )
+                )
+                precise_valid = all(
+                    stamp is None or cutoff < stamp <= generated
+                    for stamp in (published, event)
+                )
+            else:
+                date_only_valid = True
+                precise_valid = cutoff < published <= generated and cutoff < event <= generated
             if (
                 status not in RESULT_STATUSES
                 or not item["source_verified"]
@@ -92,10 +148,7 @@ class LunaRun:
                        or any(char.isspace() for char in url)
                        for url in [item["url"], *item["evidence_urls"]])
                 or not item["evidence_urls"]
-                or published is None
-                or not cutoff < published <= generated
-                or event is None
-                or not cutoff < event <= generated
+                or not (date_only_valid and precise_valid)
             ):
                 raise HandoffValidationError("新闻缺少本次搜索的原文证据或日期超出窗口")
             categories_with_news.add(item["category"])
@@ -110,22 +163,30 @@ class LunaRun:
 
     def report_status(self, paths: RuntimePaths, database: Database) -> dict[str, Any]:
         """只加载本次已完成导入的交接，失败时让日报继续并注明缺口。"""
+        if self.key is None:
+            try:
+                return self.validate(load_handoff(self.handoff_path(paths)))
+            except (HandoffValidationError, OSError):
+                return {
+                    "handoff_error": "没有可用的已验证搜索交接",
+                    "search_status": dict.fromkeys(SEARCH_CATEGORIES, "not_run"),
+                }
         run = database.get_run(self.key)
         if run is None or run["status"] != "success":
             return {
-                "handoff_error": "本次 Luna 搜索没有可用交接" if run is None else "本次 Luna 交接导入失败",
+                "handoff_error": "本次搜索没有可用交接" if run is None else "本次日报交接导入失败",
                 "search_status": dict.fromkeys(SEARCH_CATEGORIES, "not_run"),
             }
         try:
             return self.validate(load_handoff(self.handoff_path(paths)))
         except HandoffValidationError:
             return {
-                "handoff_error": "本次 Luna 交接校验失败",
+                "handoff_error": "本次日报交接校验失败",
                 "search_status": dict.fromkeys(SEARCH_CATEGORIES, "not_run"),
             }
 
 
-class LunaReportStore:
+class ReportDeliveryStore:
     """按日报日期和私聊目标保存产物，并原子更新独立投递状态。"""
 
     def __init__(self, database: Database, report_date: date, target: str) -> None:
@@ -136,7 +197,7 @@ class LunaReportStore:
     def result(self) -> dict[str, Any] | None:
         """返回已有报告和投递状态，文件缺失时阻止静默重新生成。"""
         row = self.database.connection.execute(
-            "SELECT payload, state FROM luna_reports WHERE report_date = ? AND target = ?", self.key,
+            "SELECT payload, state FROM report_deliveries WHERE report_date = ? AND target = ?", self.key,
         ).fetchone()
         if row is None:
             return None
@@ -154,7 +215,7 @@ class LunaReportStore:
         """预留一个日报日期和聊天目标的生成资格。"""
         with self.database.transaction() as connection:
             cursor = connection.execute(
-                "INSERT INTO luna_reports (report_date, target, state) VALUES (?, ?, 'generating') "
+                "INSERT INTO report_deliveries (report_date, target, state) VALUES (?, ?, 'generating') "
                 "ON CONFLICT(report_date, target) DO NOTHING",
                 self.key,
             )
@@ -164,7 +225,7 @@ class LunaReportStore:
         """生成完成后保存实际报告路径及采集状态。"""
         with self.database.transaction() as connection:
             connection.execute(
-                "UPDATE luna_reports SET payload = ?, state = 'ready' WHERE report_date = ? AND target = ?",
+                "UPDATE report_deliveries SET payload = ?, state = 'ready' WHERE report_date = ? AND target = ?",
                 (json.dumps(payload, ensure_ascii=False), *self.key),
             )
 
@@ -172,7 +233,7 @@ class LunaReportStore:
         """释放已确认未生成可交付报告的占位，允许恢复生成。"""
         with self.database.transaction() as connection:
             connection.execute(
-                "DELETE FROM luna_reports WHERE report_date = ? AND target = ? AND state = 'generating'",
+                "DELETE FROM report_deliveries WHERE report_date = ? AND target = ? AND state = 'generating'",
                 self.key,
             )
 
@@ -181,7 +242,7 @@ class LunaReportStore:
         allowed = DELIVERY_TRANSITIONS[state]
         with self.database.transaction() as connection:
             cursor = connection.execute(
-                "UPDATE luna_reports SET state = ? WHERE report_date = ? AND target = ? "
+                "UPDATE report_deliveries SET state = ? WHERE report_date = ? AND target = ? "
                 "AND state IN (?, ?)",
                 (state, *self.key, allowed[0], allowed[-1]),
             )
@@ -194,4 +255,4 @@ class LunaReportStore:
     def report_dir(self, paths: RuntimePaths) -> Path:
         """为不同私聊目标分配独立产物目录，防止相同日期相互覆盖。"""
         digest = sha256(self.key[1].encode("utf-8")).hexdigest()
-        return paths.reports_dir / "luna" / digest
+        return paths.reports_dir / "gpt-dots" / digest

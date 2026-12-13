@@ -1,4 +1,4 @@
-"""Bilibili 与 YouTube 创作者主页链接解析。"""
+"""YouTube 创作者主页链接解析。"""
 
 from __future__ import annotations
 
@@ -7,20 +7,11 @@ import re
 from urllib.parse import urlsplit
 
 
-SUPPORTED_PLATFORMS = frozenset(
-    {
-        "bilibili",
-        "youtube",
-    }
-)
 _YOUTUBE_CHANNEL_ID_PATTERN = re.compile(
     r"^UC[0-9A-Za-z_-]{3,}$"
 )
 _YOUTUBE_HANDLE_PATTERN = re.compile(
     r"^@[A-Za-z0-9._-]{2,}$"
-)
-_BILIBILI_UID_PATTERN = re.compile(
-    r"^[0-9]+$"
 )
 _YOUTUBE_RESOLVED_CHANNEL_PATTERN = re.compile(
     r"(?:youtube\.com/|\"channelId\"\s*:\s*\")"
@@ -45,15 +36,10 @@ class ParsedCreatorUrl:
 def parse_creator_url(
     url: str,
 ) -> ParsedCreatorUrl:
-    """根据域名解析 Bilibili 或 YouTube 创作者主页链接。"""
+    """根据域名解析 YouTube 创作者主页链接。"""
     cleaned = _clean_url(url)
     parsed = urlsplit(cleaned)
     hostname = (parsed.hostname or "").lower()
-    if hostname in {
-        "space.bilibili.com",
-        "www.bilibili.com",
-    }:
-        return parse_bilibili_url(cleaned)
     if hostname in {
         "youtube.com",
         "www.youtube.com",
@@ -61,34 +47,7 @@ def parse_creator_url(
     }:
         return parse_youtube_channel_url(cleaned)
     raise CreatorUrlError(
-        "只支持 space.bilibili.com 和 youtube.com 创作者主页链接"
-    )
-
-
-def parse_bilibili_url(
-    url: str,
-) -> ParsedCreatorUrl:
-    """从 Bilibili 空间链接中提取数字 UID。"""
-    cleaned = _clean_url(url)
-    parsed = urlsplit(cleaned)
-    hostname = (parsed.hostname or "").lower()
-    if hostname not in {
-        "space.bilibili.com",
-        "www.bilibili.com",
-    }:
-        raise CreatorUrlError("不是受支持的 Bilibili 空间链接")
-    segments = [
-        value
-        for value in parsed.path.split("/")
-        if value
-    ]
-    uid = segments[0] if segments else ""
-    if not _BILIBILI_UID_PATTERN.fullmatch(uid):
-        raise CreatorUrlError("Bilibili 空间链接中没有可确认的 UID")
-    return ParsedCreatorUrl(
-        platform="bilibili",
-        account_key=uid,
-        canonical_url=f"https://space.bilibili.com/{uid}",
+        "只支持 YouTube 频道主页链接"
     )
 
 

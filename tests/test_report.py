@@ -378,7 +378,7 @@ class ReportTestCase(unittest.TestCase):
             "print('中文内容')\n"
             "```\n\n"
             "## 创作者动态\n\n"
-            "### B站\n\n"
+            "### YouTube\n\n"
             "保留 partial 状态。\n"
         )
 
@@ -433,7 +433,7 @@ class ReportTestCase(unittest.TestCase):
         content = (
             "# 每日技术情报 - 2026-11-22\n\n"
             "## 中文章节\n\n"
-            "保留 B站、YouTube 和 partial 状态。\n"
+            "保留 YouTube 和 partial 状态。\n"
         )
         report_path.write_text(
             content,
@@ -466,7 +466,7 @@ class ReportTestCase(unittest.TestCase):
             len(result["messages"]),
         )
         self.assertIn(
-            "B站、YouTube 和 partial",
+            "YouTube 和 partial",
             result["messages"][0],
         )
 
@@ -590,25 +590,12 @@ class ReportTestCase(unittest.TestCase):
                         "thumbnail": "https://img.example/yt.jpg",
                     },
                 },
-                {
-                    "platform": "bilibili",
-                    "content_type": "dynamic",
-                    "external_id": "dy-1",
-                    "creator_name": "测试 UP 主",
-                    "title": "文字动态摘要",
-                    "summary": "文字动态摘要",
-                    "url": "https://t.bilibili.com/dy-1",
-                    "published_at": "2026-11-22T09:00:00+00:00",
-                    "metadata": {
-                        "dynamic_type": "文字动态",
-                    },
-                },
             ],
             creator_status={
                 "status": "partial",
                 "failures": [
                     {
-                        "platform": "bilibili",
+                        "platform": "youtube",
                         "content_type": "video",
                         "error": "接口超时",
                     }
@@ -617,13 +604,11 @@ class ReportTestCase(unittest.TestCase):
         )
 
         self.assertIn("## 创作者动态追踪", markdown)
-        self.assertIn("### 今日 B站新视频（0 条）", markdown)
-        self.assertIn("采集失败，无法确认今日更新。", markdown)
-        self.assertIn("### 今日 B站新动态（1 条）", markdown)
         self.assertIn("### 今日 YouTube 新视频（1 条）", markdown)
+        self.assertNotIn("B站", markdown)
         self.assertIn("Example Channel", markdown)
         self.assertIn("https://www.youtube.com/watch?v=yt-1", markdown)
-        self.assertIn("数据不完整", markdown)
+        self.assertIn("采集状态：数据不完整。", markdown)
         self.assertIn("接口超时", markdown)
 
 

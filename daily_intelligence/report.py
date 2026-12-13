@@ -26,8 +26,6 @@ SECTION_LABELS = {
     "software": "软件开发",
 }
 CREATOR_SECTION_DEFINITIONS = (
-    ("bilibili", "video", "今日 B站新视频"),
-    ("bilibili", "dynamic", "今日 B站新动态"),
     ("youtube", "video", "今日 YouTube 新视频"),
 )
 QQ_DEFAULT_MAX_CHARS = 3500
@@ -111,8 +109,6 @@ class DailyReportRenderer:
         collection_status: dict[str, Any] | None = None,
         creator_updates: Iterable[dict[str, Any]] | None = None,
         creator_status: dict[str, Any] | None = None,
-        *,
-        include_bilibili: bool = True,
     ) -> str:
         """渲染摘要、项目、新闻、重点推荐和数据来源状态。"""
         current_date = report_date or date_in_timezone(
@@ -170,7 +166,6 @@ class DailyReportRenderer:
             self._render_creator_updates(
                 creator_updates or [],
                 creator_status or status.get("creator_updates") or {},
-                include_bilibili=include_bilibili,
             )
         )
         output.append("## 今日重点推荐")
@@ -509,14 +504,9 @@ class DailyReportRenderer:
         self,
         updates: Iterable[dict[str, Any]],
         status: dict[str, Any],
-        *,
-        include_bilibili: bool,
     ) -> list[str]:
         """按日报启用的平台渲染创作者更新。"""
-        sections = [
-            section for section in CREATOR_SECTION_DEFINITIONS
-            if include_bilibili or section[0] != "bilibili"
-        ]
+        sections = CREATOR_SECTION_DEFINITIONS
         grouped: dict[tuple[str, str], list[dict[str, Any]]] = {
             (
                 platform,
@@ -576,7 +566,6 @@ class DailyReportRenderer:
                     self._render_creator_update(
                         update,
                         index,
-                        content_type,
                     )
                 )
         failures = status.get("failures") or []
@@ -610,9 +599,8 @@ class DailyReportRenderer:
     def _render_creator_update(
         update: dict[str, Any],
         index: int,
-        content_type: str,
     ) -> list[str]:
-        """渲染单条创作者更新并保留原始链接。"""
+        """渲染一条 YouTube 视频更新并保留原始链接。"""
         metadata = update.get("metadata") or {}
         creator_name = str(
             update.get("creator_name")
@@ -625,34 +613,10 @@ class DailyReportRenderer:
         url = str(
             update.get("url") or ""
         )
-        lines = [
-            f"{index}. {creator_name}："
-            f"《{title}》"
-            if content_type == "video"
-            else f"{index}. {creator_name}（"
-            f"{metadata.get('dynamic_type') or '动态'}）",
-        ]
+        lines = [f"{index}. {creator_name}：《{title}》"]
         if update.get("historical_backfill"):
             lines.append("   历史补采")
-        if content_type == "dynamic":
-            lines.append(
-                "   内容："
-                + _short_text(
-                    str(
-                        update.get("summary")
-                        or update.get("content")
-                        or title
-                    ),
-                    300,
-                )
-            )
-            images = metadata.get("images") or []
-            for image_url in images[:3]:
-                lines.append(
-                    "   图片："
-                    + str(image_url)
-                )
-        elif metadata.get("thumbnail"):
+        if metadata.get("thumbnail"):
             lines.append(
                 "   封面："
                 + str(metadata.get("thumbnail"))
@@ -1260,7 +1224,7 @@ def save_report(
     *,
     report_dir: Path | None = None,
 ) -> Path:
-    """把完整 Markdown 日报原子保存到默认目录或 Luna 的聊天目录。"""
+    """把完整 Markdown 日报原子保存到指定目录。"""
     directory = report_dir or paths.reports_dir
     report_path = directory / f"{report_date.isoformat()}.md"
     return _save_markdown(

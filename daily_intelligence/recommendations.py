@@ -95,7 +95,7 @@ class RecommendationEngine:
                 item.get("published_at") or "",
             )
         )
-        # Luna 需要在去重之后分配名额，普通推荐仍使用原来的候选上限。
+        # 日报需在去重之后分别分配项目和新闻名额，不能共用全局候选上限。
         if limit is None:
             limit = len(results)
         selected = results[: max(0, limit)]

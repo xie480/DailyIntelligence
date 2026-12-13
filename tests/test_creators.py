@@ -14,16 +14,13 @@ from daily_intelligence.creator_service import (
 )
 from daily_intelligence.creator_urls import (
     CreatorUrlError,
-    parse_bilibili_url,
     parse_creator_url,
     parse_youtube_channel_url,
 )
 from daily_intelligence.database import Database
 from daily_intelligence.collectors.creators import (
-    BilibiliCollector,
     YouTubeCollector,
     parse_youtube_feed,
-    sign_wbi,
 )
 from daily_intelligence.models import CreatorAccount, CreatorUpdate, Item
 from tests.test_support import temporary_directory
@@ -54,11 +51,8 @@ class CreatorFoundationTestCase(unittest.TestCase):
         """关闭数据库连接。"""
         self.database.close()
 
-    def test_bilibili_and_youtube_urls_are_parsed_to_stable_keys(self) -> None:
-        """B 站 UID、频道 ID 和 handle 应被解析为稳定账号键。"""
-        bilibili = parse_bilibili_url(
-            "https://space.bilibili.com/123456?from=search"
-        )
+    def test_youtube_urls_are_parsed_to_stable_keys(self) -> None:
+        """YouTube 频道 ID 和 handle 应被解析为稳定账号键。"""
         channel = parse_youtube_channel_url(
             "https://www.youtube.com/channel/UC_example"
         )
@@ -66,8 +60,6 @@ class CreatorFoundationTestCase(unittest.TestCase):
             "https://www.youtube.com/@ExampleChannel"
         )
 
-        self.assertEqual(bilibili.account_key, "123456")
-        self.assertEqual(bilibili.canonical_url, "https://space.bilibili.com/123456")
         self.assertEqual(channel.account_key, "UC_example")
         self.assertEqual(handle.account_key, "@ExampleChannel")
         self.assertTrue(handle.requires_resolution)
@@ -77,7 +69,7 @@ class CreatorFoundationTestCase(unittest.TestCase):
         with self.assertRaises(CreatorUrlError):
             parse_creator_url("https://www.youtube.com/watch?v=video")
         with self.assertRaises(CreatorUrlError):
-            parse_creator_url("https://space.bilibili.com/not-a-uid")
+            parse_creator_url("https://space.bilibili.com/123456")
 
     def test_first_creator_window_is_limited_to_24_hours(self) -> None:
         """首次模块运行最多回溯 24 小时并使用带时区时间。"""
@@ -155,27 +147,27 @@ class CreatorFoundationTestCase(unittest.TestCase):
         self.database.authorize_creator_owner("qq:owner")
         service = CreatorAccountService(self.database)
         account = service.add_account(
-            "https://space.bilibili.com/123456",
+            "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
             owner_key="qq:owner",
             display_name="测试 UP 主",
         )
 
-        self.assertEqual(account["account_key"], "123456")
+        self.assertEqual(account["account_key"], "UCabcdefghijklmnopqrstuv")
         self.assertEqual(
             service.list_accounts("qq:owner")[0]["display_name"],
             "测试 UP 主",
         )
         with self.assertRaises(ValueError):
             service.add_account(
-                "https://space.bilibili.com/123456",
+                "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
                 owner_key="qq:owner",
             )
         with self.assertRaises(PermissionError):
             service.list_accounts("qq:other")
 
         service.pause_account(
-            "bilibili",
-            "123456",
+            "youtube",
+            "UCabcdefghijklmnopqrstuv",
             owner_key="qq:owner",
         )
         self.assertEqual(
@@ -183,27 +175,24 @@ class CreatorFoundationTestCase(unittest.TestCase):
             "paused",
         )
         service.resume_account(
-            "bilibili",
-            "123456",
+            "youtube",
+            "UCabcdefghijklmnopqrstuv",
             owner_key="qq:owner",
         )
         service.configure_account(
-            "bilibili",
-            "123456",
+            "youtube",
+            "UCabcdefghijklmnopqrstuv",
             owner_key="qq:owner",
-            monitor_videos=True,
-            monitor_dynamics=False,
+            monitor_videos=False,
         )
-        self.assertFalse(
-            bool(service.list_accounts("qq:owner")[0]["monitor_dynamics"])
-        )
+        self.assertFalse(service.list_accounts("qq:owner")[0]["monitor_videos"])
 
     def test_first_private_sender_is_bootstrapped_as_creator_owner(self) -> None:
         """没有预置白名单时，首个私聊 sender 应自动登记为唯一 owner。"""
         service = CreatorAccountService(self.database)
 
         account = service.add_account(
-            "https://space.bilibili.com/123456",
+            "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
             owner_key="qq:first-sender",
         )
 
@@ -229,16 +218,10 @@ class CreatorFoundationTestCase(unittest.TestCase):
             self.database.is_creator_owner_authorized("qq:second-sender")
         )
 
-    def test_youtube_account_cannot_enable_dynamic_monitoring(self) -> None:
-        """YouTube 账号只允许视频监控。"""
-        self.database.authorize_creator_owner("qq:owner")
-        service = CreatorAccountService(self.database)
+    def test_bilibili_url_is_not_supported(self) -> None:
+        """B 站链接不再进入创作者账号解析流程。"""
         with self.assertRaises(ValueError):
-            service.add_account(
-                "https://www.youtube.com/channel/UC_example",
-                owner_key="qq:owner",
-                monitor_dynamics=True,
-            )
+            parse_creator_url("https://space.bilibili.com/123456")
 
     def test_v1_database_migrates_to_creator_schema_without_losing_items(self) -> None:
         """旧 v1 数据库升级后应保留项目并创建创作者表。"""
@@ -291,163 +274,12 @@ class CreatorFoundationTestCase(unittest.TestCase):
             upgraded.connection.execute(
                 "SELECT MAX(version) FROM schema_version"
             ).fetchone()[0],
-            3,
-        )
-
-
-class FakeBilibiliClient:
-    """为分页和动态分类测试提供可控的 Bilibili 响应。"""
-
-    def __init__(self) -> None:
-        """准备分页数据。"""
-        self.video_pages = {
-            1: {
-                "data": {
-                    "list": {
-                        "vlist": [
-                            {
-                                "bvid": "BV_recent_1",
-                                "title": "最近视频",
-                                "created": 1795348800,
-                                "author": "测试 UP 主",
-                            },
-                            {
-                                "bvid": "BV_old",
-                                "title": "旧视频",
-                                "created": 1795000000,
-                                "author": "测试 UP 主",
-                            },
-                        ]
-                    },
-                    "page": {
-                        "count": 2,
-                        "pages": 2,
-                        "pn": 1,
-                    },
-                }
-            },
-            2: {
-                "data": {
-                    "list": {
-                        "vlist": [
-                            {
-                                "bvid": "BV_recent_2",
-                                "title": "第二个最近视频",
-                                "created": 1795345200,
-                                "author": "测试 UP 主",
-                            }
-                        ]
-                    },
-                    "page": {
-                        "count": 2,
-                        "pages": 2,
-                        "pn": 2,
-                    },
-                }
-            },
-        }
-        self.dynamic_pages = [
-            {
-                "data": {
-                    "items": [
-                        {
-                            "id_str": "dynamic-forward",
-                            "type": "DYNAMIC_TYPE_FORWARD",
-                            "modules": {
-                                "module_author": {
-                                    "name": "测试 UP 主",
-                                    "pub_ts": 1795347000,
-                                },
-                                "module_dynamic": {
-                                    "desc": {
-                                        "text": "转发一条消息"
-                                    },
-                                    "orig": {
-                                        "desc": {
-                                            "text": "原动态内容"
-                                        }
-                                    },
-                                },
-                            },
-                        },
-                        {
-                            "id_str": "dynamic-draw",
-                            "type": "DYNAMIC_TYPE_DRAW",
-                            "modules": {
-                                "module_author": {
-                                    "name": "测试 UP 主",
-                                    "pub_ts": 1795346000,
-                                },
-                                "module_dynamic": {
-                                    "desc": {
-                                        "text": "图片动态"
-                                    },
-                                    "major": {
-                                        "draw": {
-                                            "items": [
-                                                {
-                                                    "src": "https://img.example/1.jpg"
-                                                }
-                                            ]
-                                        }
-                                    },
-                                },
-                            },
-                        },
-                        {
-                            "id_str": "dynamic-video",
-                            "type": "DYNAMIC_TYPE_AV",
-                            "modules": {
-                                "module_author": {
-                                    "name": "测试 UP 主",
-                                    "pub_ts": 1795345000,
-                                },
-                                "module_dynamic": {
-                                    "major": {
-                                        "archive": {
-                                            "bvid": "BV_recent_1"
-                                        }
-                                    }
-                                },
-                            },
-                        },
-                    ],
-                    "has_more": False,
-                }
-            }
-        ]
-
-    def fetch_video_page(
-        self,
-        uid: str,
-        page: int,
-        page_size: int = 30,
-    ) -> dict[str, object]:
-        """返回指定页投稿。"""
-        return self.video_pages.get(
-            page,
-            {
-                "data": {
-                    "list": {
-                        "vlist": []
-                    }
-                }
-            },
-        )
-
-    def fetch_dynamic_page(
-        self,
-        uid: str,
-        offset: str = "",
-    ) -> dict[str, object]:
-        """返回一页动态。"""
-        return self.dynamic_pages.pop(
-            0
+            5,
         )
 
 
 class CreatorCollectorTestCase(unittest.TestCase):
-    """验证平台响应解析、分页和去重。"""
+    """验证 YouTube Feed 响应解析、窗口过滤和去重。"""
 
     def setUp(self) -> None:
         """准备覆盖测试数据的时间窗口和账号。"""
@@ -468,43 +300,11 @@ class CreatorCollectorTestCase(unittest.TestCase):
             ),
         )
         self.account = CreatorAccount(
-            platform="bilibili",
-            account_key="123456",
-            display_name="测试 UP 主",
-            profile_url="https://space.bilibili.com/123456",
+            platform="youtube",
+            account_key="UCabcdefghijklmnopqrstuv",
+            display_name="测试频道",
+            profile_url="https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
             owner_key="qq:owner",
-        )
-
-    def test_bilibili_collector_paginates_and_filters_old_videos(self) -> None:
-        """投稿采集应继续翻页并只返回窗口内的 BV 号。"""
-        client = FakeBilibiliClient()
-        updates = BilibiliCollector(client).collect_videos(
-            self.account,
-            self.window,
-        )
-
-        self.assertEqual(
-            [item.external_id for item in updates],
-            ["BV_recent_1", "BV_recent_2"],
-        )
-
-    def test_bilibili_dynamic_collector_classifies_and_skips_video_cards(self) -> None:
-        """文字、图片、转发动态应保留，视频卡片应交给视频板块。"""
-        client = FakeBilibiliClient()
-        updates = BilibiliCollector(client).collect_dynamics(
-            self.account,
-            self.window,
-        )
-
-        self.assertEqual(
-            [item.external_id for item in updates],
-            ["dynamic-forward", "dynamic-draw"],
-        )
-        self.assertEqual(updates[0].metadata["dynamic_type"], "转发动态")
-        self.assertEqual(updates[1].metadata["dynamic_type"], "图片动态")
-        self.assertEqual(
-            updates[1].metadata["images"],
-            ["https://img.example/1.jpg"],
         )
 
     def test_youtube_atom_feed_filters_window_and_deduplicates_video_id(self) -> None:
@@ -550,72 +350,32 @@ class CreatorCollectorTestCase(unittest.TestCase):
             "https://img.example/video.jpg",
         )
 
-    def test_bilibili_wbi_signature_contains_stable_timestamp_and_digest(self) -> None:
-        """WBI 签名应使用排序参数、wts 和 32 位 MD5。"""
-        signed = sign_wbi(
-            {
-                "foo": "a b",
-                "bar": "!",
-            },
-            "a" * 32,
-            "b" * 32,
-            now=1700000000,
-        )
-
-        self.assertEqual(signed["wts"], "1700000000")
-        self.assertEqual(len(signed["w_rid"]), 32)
-        self.assertNotIn("!", signed["w_rid"])
-
-
 class FakeCreatorCollector:
-    """为检查点测试提供可切换成功/失败的采集器。"""
+    """为 YouTube 检查点测试提供可切换的账号级故障。"""
 
     def __init__(self) -> None:
-        """初始化动态采集失败开关。"""
-        self.fail_dynamics = True
+        """初始化失败账号集合。"""
+        self.failed_account_keys: set[str] = set()
+        self.fail_all = False
 
     def collect_videos(
         self,
         account: dict[str, object],
         window: CreatorWindow,
     ) -> list[CreatorUpdate]:
-        """返回窗口内的一条视频。"""
+        """按账号模拟成功或失败的视频 Feed 请求。"""
+        account_key = str(account["account_key"])
+        if self.fail_all or account_key in self.failed_account_keys:
+            raise RuntimeError("YouTube feed unavailable")
         return [
             CreatorUpdate(
-                platform=str(account["platform"]),
+                platform="youtube",
                 content_type="video",
-                external_id="video-1",
+                external_id=account_key,
                 creator_name=str(account["display_name"]),
-                title="测试视频",
-                url="https://example.com/video-1",
-                published_at=(
-                    window.window_end - timedelta(minutes=5)
-                ).isoformat(),
-            )
-        ]
-
-    def collect_dynamics(
-        self,
-        account: dict[str, object],
-        window: CreatorWindow,
-    ) -> list[CreatorUpdate]:
-        """首次调用模拟接口失败，后续返回一条动态。"""
-        if self.fail_dynamics:
-            raise RuntimeError("dynamic endpoint unavailable")
-        return [
-            CreatorUpdate(
-                platform="bilibili",
-                content_type="dynamic",
-                external_id="dynamic-1",
-                creator_name=str(account["display_name"]),
-                title="测试动态",
-                url="https://t.bilibili.com/dynamic-1",
-                published_at=(
-                    window.window_end - timedelta(minutes=3)
-                ).isoformat(),
-                metadata={
-                    "dynamic_type": "文字动态",
-                },
+                title="测试频道更新",
+                url=f"https://www.youtube.com/watch?v={account_key}",
+                published_at=(window.window_end - timedelta(minutes=5)).isoformat(),
             )
         ]
 
@@ -642,15 +402,21 @@ class CreatorCollectionTestCase(unittest.TestCase):
             self.database
         )
         self.manager.add_account(
-            "https://space.bilibili.com/123456",
+            "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
             owner_key="qq:owner",
-            display_name="测试 UP 主",
+            display_name="测试频道 A",
+            created_at="2026-11-22T00:00:00+00:00",
+        )
+        self.manager.add_account(
+            "https://www.youtube.com/channel/UCzzzzzzzzzzzzzzzzzzzzzz",
+            owner_key="qq:owner",
+            display_name="测试频道 B",
             created_at="2026-11-22T00:00:00+00:00",
         )
         self.collector = FakeCreatorCollector()
+        self.collector.failed_account_keys.add("UCabcdefghijklmnopqrstuv")
         self.service = CreatorUpdatesService(
             self.database,
-            bilibili_collector=self.collector,
             youtube_collector=self.collector,
         )
 
@@ -658,116 +424,53 @@ class CreatorCollectionTestCase(unittest.TestCase):
         """关闭数据库连接。"""
         self.database.close()
 
-    def test_source_failure_does_not_advance_checkpoint_and_other_source_survives(self) -> None:
-        """动态失败不能影响视频事件保存或视频来源进度。"""
-        end = datetime(
-            2026,
-            11,
-            23,
-            0,
-            tzinfo=UTC,
-        )
-        result = self.service.collect(
-            window_end=end,
-            run_key="creator:test-1",
-        )
-        account = self.database.get_creator_account(
-            "bilibili",
-            "123456",
-        )
-        assert account is not None
-        video_checkpoint = self.database.get_creator_checkpoint(
-            int(account["id"]),
-            "video",
-        )
-        dynamic_checkpoint = self.database.get_creator_checkpoint(
-            int(account["id"]),
-            "dynamic",
-        )
+    def test_source_failure_does_not_advance_checkpoint_and_other_account_survives(self) -> None:
+        """单个频道 Feed 失败不影响其他频道，失败频道游标保持原位。"""
+        end = datetime(2026, 11, 23, 0, tzinfo=UTC)
+        result = self.service.collect(window_end=end, run_key="creator:test-1")
+        failed = self.database.get_creator_account("youtube", "UCabcdefghijklmnopqrstuv")
+        succeeded = self.database.get_creator_account("youtube", "UCzzzzzzzzzzzzzzzzzzzzzz")
+        assert failed is not None and succeeded is not None
+        failed_checkpoint = self.database.get_creator_checkpoint(int(failed["id"]), "video")
+        success_checkpoint = self.database.get_creator_checkpoint(int(succeeded["id"]), "video")
 
         self.assertEqual(result.status, "partial")
         self.assertEqual(len(result.successful), 1)
         self.assertEqual(len(result.failures), 1)
-        self.assertIsNone(video_checkpoint["last_success_end"])
-        self.assertEqual(dynamic_checkpoint["last_status"], "failed")
-        self.assertEqual(
-            len(
-                self.service.report_updates(result)
-            ),
-            1,
-        )
+        self.assertEqual(failed_checkpoint["last_status"], "failed")
+        self.assertIsNone(failed_checkpoint["last_success_end"])
+        self.assertIsNone(success_checkpoint["last_success_end"])
+        self.assertEqual(len(self.service.report_updates(result)), 1)
 
-        self.service.finalize(
-            result,
-            report_saved=True,
-        )
-        video_checkpoint = self.database.get_creator_checkpoint(
-            int(account["id"]),
-            "video",
-        )
-        dynamic_checkpoint = self.database.get_creator_checkpoint(
-            int(account["id"]),
-            "dynamic",
+        self.service.finalize(result, report_saved=True)
+        self.assertIsNone(
+            self.database.get_creator_checkpoint(int(failed["id"]), "video")["last_success_end"]
         )
         self.assertEqual(
-            video_checkpoint["last_success_end"],
+            self.database.get_creator_checkpoint(int(succeeded["id"]), "video")["last_success_end"],
             end.isoformat(),
         )
-        self.assertIsNone(dynamic_checkpoint["last_success_end"])
-        self.assertEqual(
-            self.database.get_creator_global_last_success_end(),
-            end.isoformat(),
-        )
+        self.assertEqual(self.database.get_creator_global_last_success_end(), end.isoformat())
 
     def test_report_failure_keeps_checkpoint_and_retry_is_idempotent(self) -> None:
-        """报告未落盘时不推进检查点，重试不会产生重复事件。"""
-        end = datetime(
-            2026,
-            11,
-            23,
-            0,
-            tzinfo=UTC,
-        )
-        first = self.service.collect(
-            window_end=end,
-            run_key="creator:test-2",
-        )
-        self.service.finalize(
-            first,
-            report_saved=False,
-        )
-        account = self.database.get_creator_account(
-            "bilibili",
-            "123456",
-        )
-        assert account is not None
-        checkpoint = self.database.get_creator_checkpoint(
-            int(account["id"]),
-            "video",
-        )
-        self.assertIsNone(checkpoint["last_success_end"])
+        """报告未落盘时不推进游标，重试按视频 ID 去重。"""
+        end = datetime(2026, 11, 23, 0, tzinfo=UTC)
+        self.collector.fail_all = True
+        first = self.service.collect(window_end=end, run_key="creator:test-2")
+        self.service.finalize(first, report_saved=False)
+        for account_key in ("UCabcdefghijklmnopqrstuv", "UCzzzzzzzzzzzzzzzzzzzzzz"):
+            account = self.database.get_creator_account("youtube", account_key)
+            assert account is not None
+            checkpoint = self.database.get_creator_checkpoint(int(account["id"]), "video")
+            self.assertIsNone(checkpoint["last_success_end"])
 
-        self.collector.fail_dynamics = False
-        second = self.service.collect(
-            window_end=end,
-            run_key="creator:test-3",
-        )
+        self.collector.fail_all = False
+        self.collector.failed_account_keys.clear()
+        second = self.service.collect(window_end=end, run_key="creator:test-3")
         self.assertEqual(second.status, "success")
         self.assertEqual(
-            self.database.connection.execute(
-                "SELECT COUNT(*) FROM creator_events"
-            ).fetchone()[0],
+            self.database.connection.execute("SELECT COUNT(*) FROM creator_events").fetchone()[0],
             2,
         )
-        self.service.finalize(
-            second,
-            report_saved=True,
-        )
-        self.assertEqual(
-            self.database.get_creator_global_last_success_end(),
-            end.isoformat(),
-        )
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.service.finalize(second, report_saved=True)
+        self.assertEqual(self.database.get_creator_global_last_success_end(), end.isoformat())

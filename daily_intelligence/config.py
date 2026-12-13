@@ -27,7 +27,6 @@ HERMES_HANDOFF_FILE_NAME = "hermes-handoff.json"
 PROJECT_ENV_FILE_NAME = ".env"
 GITHUB_TOKEN_NAME = "GITHUB_TOKEN"
 GITHUB_PROXY_NAME = "GITHUB_PROXY"
-BILIBILI_COOKIE_NAME = "BILIBILI_COOKIE"
 CREATOR_ADMIN_KEYS_NAME = "CREATOR_ADMIN_KEYS"
 _ENV_KEY_PATTERN = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*$"
@@ -120,15 +119,6 @@ class ProjectSettings:
         ):
             return "project_env"
         return "auto"
-
-    @property
-    def bilibili_cookie(self) -> str | None:
-        """返回内存中使用的 Bilibili Cookie，空值表示匿名请求。"""
-        return _clean_setting_value(
-            self.variables.get(
-                BILIBILI_COOKIE_NAME
-            )
-        )
 
     @property
     def creator_admin_keys(self) -> tuple[str, ...]:

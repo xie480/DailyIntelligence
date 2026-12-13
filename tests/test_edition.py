@@ -1,13 +1,14 @@
-"""Luna 分池配额及编辑边界回归。"""
+"""共享日报分池配额及编辑边界回归。"""
 
 from datetime import datetime, timedelta, timezone
 import json
+from urllib.parse import quote
 import unittest
 
 from daily_intelligence.config import RuntimePaths
 from daily_intelligence.database import Database
-from daily_intelligence.luna import LunaRun
-from daily_intelligence.luna_edition import select_edition, render_edition, write_facts
+from daily_intelligence.report_state import ReportRun
+from daily_intelligence.edition import select_edition, render_edition, write_facts
 from daily_intelligence.models import Item
 from daily_intelligence.profile import InterestProfileStore
 from daily_intelligence.recommendations import RecommendationEngine
@@ -18,27 +19,29 @@ NOW = datetime(2026, 12, 12, 12, tzinfo=timezone.utc)
 
 
 class EditionTests(unittest.TestCase):
-    """使用真实 SQLite 和画像打分检查 Luna 选稿。"""
+    """使用真实 SQLite 和画像打分检查共享日报选稿。"""
 
     def setUp(self):
         """初始化独立数据库和本次交接。"""
-        temp = temporary_directory(prefix="luna-edition-")
+        temp = temporary_directory(prefix="shared-edition-")
         self.addCleanup(temp.cleanup)
         self.paths = RuntimePaths.from_data_dir(temp.name).ensure()
         self.db = Database(self.paths.database_path)
         self.db.initialize()
         self.addCleanup(self.db.close)
         self.engine = RecommendationEngine(self.db, InterestProfileStore(self.paths, self.db))
-        self.run_info = LunaRun(NOW.isoformat(), "Asia/Shanghai", NOW)
+        self.run_info = ReportRun(NOW.isoformat(), "Asia/Shanghai", NOW)
         self.status = {"news": [], "collection_stats": {}}
 
     def add_news(self, name, hour=2, **fields):
         """将给定标题和发布时间写入库与已核实交接，返回原文。"""
-        url = f"https://example.org/{name}"
+        url = f"https://example.org/{quote(name)}"
         stamp = (NOW - timedelta(hours=hour)).isoformat()
         self.db.upsert_item(Item("news", name, url, "官方", published_at=stamp))
         news = dict(title=name, category="ai", url=url, published_at=stamp, event_at=None,
-                    source_name="官方", evidence_urls=[url], summary="已核实的原文", **fields)
+                    source_name="官方", source_verified=True, evidence_urls=[url],
+                    summary="已核实的原文")
+        news.update(fields)
         self.status["news"].append(news)
         return news
 
@@ -79,6 +82,67 @@ class EditionTests(unittest.TestCase):
         self.status["collection_stats"]["reading_urls"] = [old["url"], expired["url"]]
         sections, _ = select_edition(self.engine, self.run_info, self.status)
         self.assertEqual(list(map(len, sections)), [0, 2, 1, 0])
+
+    def test_insufficient_candidates_are_reported_without_fabrication(self):
+        """候选不足时如实显示数量缺口，中文编辑失败保留并标记原稿。"""
+        self.add_news("已核实消息一")
+        self.add_news("已核实消息二")
+        sections, _ = select_edition(self.engine, self.run_info, self.status)
+        status = {
+            "github_status": "not_run",
+            "rss_status": "empty",
+            "search_status": {"ai": "success", "agent": "empty"},
+        }
+
+        markdown, editorial_status = render_edition(
+            NOW.date(),
+            sections,
+            status,
+            {"status": "not_configured"},
+            None,
+        )
+
+        self.assertEqual(list(map(len, sections)), [0, 2, 0, 0])
+        self.assertEqual(editorial_status, "failed")
+        self.assertIn("项目收录 0 条，还缺 10 条", markdown)
+        self.assertIn("近 24 小时新闻收录 2 条，还缺 8 条", markdown)
+        self.assertGreaterEqual(markdown.count("【中文编辑未通过，保留原稿】"), 2)
+        self.assertNotIn("已核实消息三", markdown)
+
+    def test_date_only_news_is_reading_only_and_keeps_original_date(self):
+        """只有原始发布日期的新闻须单列补读，不能推算成当天新闻。"""
+        url = "https://example.org/date-only"
+        published = "2026-12-11"
+        self.db.upsert_item(
+            Item("news", "只提供日期的官方更新", url, "官方", published_at=published,
+                 summary="官方页面说明了这次更新的用途。", category="ai")
+        )
+        self.status["news"].append(
+            dict(title="只提供日期的官方更新", category="ai", url=url,
+                 published_at=published, event_at=None, source_name="官方",
+                 source_verified=True, evidence_urls=[url], summary="官方页面说明了这次更新的用途。")
+        )
+        self.status["collection_stats"]["reading_urls"] = [url]
+
+        sections, _ = select_edition(self.engine, self.run_info, self.status)
+        self.assertEqual(list(map(len, sections)), [0, 0, 1, 0])
+        status = {
+            "github_status": "not_run",
+            "rss_status": "success",
+            "search_status": {"ai": "success", "agent": "empty"},
+        }
+        markdown, _ = render_edition(NOW.date(), sections, status, {"status": "not_configured"}, None)
+        self.assertIn("原始发布日期 2026-12-11（来源未提供时分）", markdown)
+        self.assertIn("近 24 小时新闻收录 0 条，还缺 10 条", markdown)
+
+    def test_unverified_news_and_future_event_are_excluded(self):
+        """缺少原文核实的新闻及未来发布时间不能进入日报。"""
+        self.add_news("未核实内容", source_verified=False)
+        self.add_news("未来内容", hour=-1)
+
+        sections, _ = select_edition(self.engine, self.run_info, self.status)
+
+        self.assertEqual(list(map(len, sections)), [0, 0, 0, 0])
 
     def test_release_patch_grouping(self):
         """相邻碎补丁合并，人工核实不同事件后可单列。"""

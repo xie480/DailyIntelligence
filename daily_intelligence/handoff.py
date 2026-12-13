@@ -225,7 +225,7 @@ def import_handoff(
     *,
     validate_run: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """导入搜索新闻和项目分析，Luna 可以先校验本次运行的交接。"""
+    """导入搜索新闻和项目分析，可选先校验本次运行的交接。"""
     payload = load_handoff(
         source_path,
     )
@@ -246,11 +246,11 @@ def import_handoff(
             limit=5000,
         )
     ]
-    # Luna 同等可信的重复条目优先采用本次核实的原文和日期。
+    # 同一轮已核实交接优先采用本次提供的原文和日期。
     candidates = (
         [*incoming_items, *existing_items] if validate_run else [*existing_items, *incoming_items]
     )
-    # 发布公告的标题可能只差版本号。Luna 保留不同原文，交给事件分组选稿。
+    # 发布公告的标题可能只差版本号；独立搜索轮次保留不同原文供事件分组选稿。
     if validate_run:
         merged_items = deduplicate_items(candidates, similarity_threshold=None)
     else:
