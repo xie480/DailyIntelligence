@@ -1,48 +1,46 @@
-# Luna 日报送达后的 Brevo 邮件通知
+# Luna 日报送达后的邮件通知
 
-只在云端运行日报的进程配置。通知默认关闭，163 只负责收件。沿用原有聊天目标、持久库和 09:00 排程，不需要本机或 Codex 常驻。
+本地基线为 3f28ee2。只有 Luna 云端运行进程需要配置邮件。默认关闭，无需本机常开、ChatGPT 完成邮件或额外 Python 包。仓库未包含云端 run.py，以下调用示例需要映射到真实回执字段。
 
-## 切换前准备
+## 部署前先验证网络
 
-1. 在 Brevo 确认使用 [Free 方案](https://help.brevo.com/hc/en-us/articles/208580669-FAQs-What-are-the-limits-of-the-Free-plan)，无需开通付费功能。免费版每日限额 300 封，可能排队，并带有 Brevo 品牌标识。不要因为暂未收到就再次提交。
-2. 进入 Settings → Senders, Domains, IPs → Senders → Add a sender，填写显示名和发件邮箱。按提示在发件邮箱接收并输入验证码，确认显示已验证。已认证域名下的地址可能自动验证。详见 [Sender 设置](https://help.brevo.com/hc/en-us/articles/208836149-Create-a-new-sender-From-name-and-From-email)。
-3. 在 Settings → SMTP & API → API Keys & MCP 生成项目专用的 [API Key](https://help.brevo.com/hc/en-us/articles/209467485-Create-and-manage-your-API-keys)，如可选权限，只授予发送事务邮件所需权限。直接保存到云端密钥管理。不要使用 SMTP Key 或网易授权码，不要在命令、日志或聊天里粘贴密钥。
-4. 先关闭邮件开关，部署新版 daily_intelligence/luna_email.py，保留原 hook 和持久化数据库。确认旧进程已退出，避免两种发信方式同时运行。删除旧 DI_SMTP_* 注入。代码不会回退到 SMTP。
-
-项目根目录的私有 .env 由 load_project_settings 解析，同名进程变量优先。云端只需同步下列 DI_EMAIL_ 配置，注意清除会覆盖 .env 的旧值。不要上传本机整份 .env。
-
-| 变量 | 云端值 |
-| --- | --- |
-| DI_EMAIL_ENABLED | 先设 false，检查完成后设 true 或 1 |
-| DI_EMAIL_TO | 私有 .env 中的单个 163 收件地址 |
-| DI_EMAIL_FROM | 与 Brevo 已验证 Sender 完全一致的邮箱地址 |
-| DI_EMAIL_BREVO_API_KEY | 由密钥管理注入的 API Key |
-| DI_EMAIL_CHAT_URL | 可选，当前会话的 HTTPS 链接，不带访问凭证 |
-
-## 单独检查 HTTPS，不发邮件
-
-在运行日报的云端容器内执行，不带密钥，不打印响应体。该命令使用与模块相同的 Python TLS 信任配置。
+在实际跑日报的云端容器或主机内执行。此命令只建立 TCP 和 TLS 连接，校验证书与主机名，不读取邮箱配置、不登录、不发信。
 
 ```bash
 python - <<'PY'
-from contextlib import closing
-from http.client import HTTPSConnection
+import socket
 import ssl
 
-with closing(HTTPSConnection("api.brevo.com", timeout=15, context=ssl.create_default_context())) as client:
-    client.request("GET", "/v3/account")
-    with client.getresponse() as response:
-        print("HTTP", response.status)
+host = "smtp.163.com"
+with socket.create_connection((host, 465), timeout=15) as sock:
+    with ssl.create_default_context().wrap_socket(sock, server_hostname=host) as tls:
+        print("TLS OK", tls.version())
 PY
 ```
 
-未认证请求通常返回 401，说明 HTTPS 已连通。出现 403 时还需检查出口或访问限制。DNS、连接超时或证书错误应先排查云端 443 出口和证书链。不要关闭证书校验。此检查不能验证密钥、Sender 或收件效果。
+连接失败时保留错误类别，检查出口策略和证书链。不要关闭验证或切换服务。握手通过只说明网络和证书可用，无法证明授权码有效或网易会接收邮件。
+
+## 配置云端进程
+
+在发件账号启用 SMTP，生成客户端授权码。通过运行平台的环境变量和密钥管理注入配置。模块只读取进程环境，不加载 .env。发件账号和收件邮箱分别填写。
+
+| 变量 | 163 示例或用途 |
+| --- | --- |
+| DI_EMAIL_ENABLED | 默认关闭。接线验证后设为 true 或 1 |
+| DI_EMAIL_TO | 接收提醒的单个邮箱 |
+| DI_EMAIL_FROM | 发件邮箱 |
+| DI_SMTP_HOST | smtp.163.com |
+| DI_SMTP_PORT | 465 |
+| DI_SMTP_SECURITY | ssl，仅支持连接时直接建立 TLS |
+| DI_SMTP_USERNAME | 发件邮箱完整地址 |
+| DI_SMTP_PASSWORD | 发件账号客户端授权码，禁止使用网页登录密码 |
+| DI_EMAIL_CHAT_URL | 可选，当前会话的 HTTPS 链接，不含凭证 |
 
 ## run.py 接线位置
 
 report 只生成成稿。ReportDeliveryStore.transition 在事务内更新 report_deliveries，返回后才可从独立连接看到 sent。若云端还维护截稿或投递账本，等最后一笔提交成功再调用。不要挂到通用 delivery、report、采集或定时启动入口。
 
-生产 run.py 不在仓库内。已有下列调用时无需重复添加。若尚未接入，把调用放到 Luna 的送达成功分支和已送达恢复分支，置于日报重试范围之外。三个布尔值必须来自同一日期和目标的真实回执与提交结果。恢复时从持久记录还原，缺失时先核对聊天。不要把附件生成、上传请求发出或任务正常退出当作回执。
+把下面的代码放到 Luna 的送达成功分支和已送达恢复分支，置于日报重试范围之外。三个布尔值必须来自同一日期和目标的真实回执与提交结果。恢复时从持久记录还原，缺失时先核对聊天。不要把附件生成、上传请求发出或任务正常退出当作回执。
 
 ```python
 from deployment.luna_email_hook import after_luna_delivery
@@ -59,26 +57,22 @@ email_state = after_luna_delivery(
 
 传入持久化的 database/intelligence.db 路径（Path）、北京时间日报日期（date，跨日补发沿用原日期）和稳定的聊天目标字符串。连接必须能读取该库中同键的 report_deliveries 记录（state 为 sent）并写入独立的 luna_email 表。若云端只用外部账本，需先按实际结构适配送达查询，不能伪造 sent。调用结果只用于通知监控，保留原日报成功返回值。
 
-## 验证 163 实际收件
-
-确认云端加载新配置后开启邮件，按平台方式刷新运行进程。保持原排程，等待下一期正常送达。只检查该期 hook 返回值和同键的 luna_email 记录。然后在 Brevo 的事务邮件日志按收件地址、时间和主题查看处理结果，最后进入 163 网页邮箱检查收件箱及垃圾邮件。核对日期、短通知和可选链接，确认无日报正文和附件。
-
-如果需要提前单独验收，在获得真实发信授权后，可用 Brevo 后台的模板测试发送功能，选择同一已验证 Sender 和 163 地址，发送一封明确标注为测试的纯文本邮件。此项只验证收件链路，不验证项目密钥或 hook。不要伪造生产回执、重播历史日报或修改截稿时间。
-
 ## 恢复和排查
 
-程序按 [Brevo 事务邮件协议](https://developers.brevo.com/reference/send-transac-email) 向固定主机提交一次 POST /v3/smtp/email，使用 api-key 和 JSON，网络超时 15 秒。日志只记录状态、异常类型或 HTTP 状态码。保留现有表结构，messageId 只用于判定受理，不另存原始响应。
+用同一持久库、日期和目标重新调用上述函数即可单独恢复邮件。即使在账本提交后、创建邮件记录前中断，也可从已确认分支进入。不要重跑日报、重发聊天消息或更新截稿时间。不要扫描所有历史 sent 记录补发。
 
-| 状态 | 含义与操作 |
+| 结果 | 处理 |
 | --- | --- |
 | disabled / unconfirmed | 未启用或回执不全，不发信 |
-| pending | 配置缺失或明确被拒，例如 401、403、429。修正凭证、权限或等待限流解除后，仅对当前任务重新调用 hook |
-| unknown | 正在提交，或超时、断连、5xx、响应损坏、缺少有效 messageId。停止重试，先核对服务端日志 |
-| sent | 新版仅在 HTTP 201 且 messageId 为非空字符串时记录。表示 Brevo 已受理，163 实收需另查 |
-| storage_error / notification_error | 核对持久库路径、权限和原状态。保留日报成功结果 |
+| pending | 配置缺失、连接或认证失败、明确拒收。修正后仅重试通知 |
+| unknown | 已领取发送资格，可能仍在发送或最终响应丢失。禁止自动重发 |
+| sent | SMTP 已接受，不能据此断言已进收件箱。重复调用跳过 |
+| storage_error / notification_error | 检查库路径、表结构、权限与日志，核实原状态后再恢复 |
 
-请求前先把 pending 原子更新为 unknown，避免并发或中断后重复提交。确认发送进程已结束、服务端确实未受理后，才可将该日期和目标的 unknown 改回 pending。若已受理则核实后记为 sent，证据不足保持原状。旧 SMTP 的 sent 和 unknown 记录继续生效。切换时不扫描或补发历史记录，不重跑日报、不重发聊天。
+提交邮件前先把 pending 原子改成 unknown，网络操作不持有写事务。进程中断时宁可保留待核实，也不猜测是否送达。确认没有发送进程后，依据服务端记录核实。仅在确认未接受时将该日期和目标的 unknown 改回 pending，确认接受则改为 sent，证据不足保持原状。收件箱暂时看不到邮件不足以判定拒收。
+
+邮件只包含日期、日报已发到 Luna 和可选链接。日志只记录状态、异常类型或 SMTP 响应码。不要输出邮件会话调试内容。
 
 ## 本地验证
 
-基线 8773c36。12 项 Luna 通知测试使用模拟 HTTPS 和临时 SQLite，覆盖配置读取、送达回执、请求内容、重复调用、限流、超时、断连、响应异常和失败隔离。全量 python -B -m unittest discover -s tests 共 150 项通过。本地没有调用真实发信接口，云端连通性和 163 收件仍待部署后验证。
+Python 3.13.7 下运行 python -B -m unittest discover -s tests，145 项通过。7 项通知测试使用临时 SQLite 与假 SMTP，覆盖关闭、缺配置、未提交、重复调用、拒收重试、超时、回执缺失与异常隔离。未连接云端、登录邮箱或发送真实邮件。

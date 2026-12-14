@@ -1,13 +1,13 @@
-"""用真实 SQLite 和模拟 HTTP 检查 Luna 通知的提交边界。"""
+"""用真实 SQLite 和假 SMTP 检查 Luna 通知的提交边界。"""
 
 from datetime import date
 from pathlib import Path
-import json
+import smtplib
 import ssl
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from daily_intelligence.config import load_project_settings
 from daily_intelligence.database import Database
 from daily_intelligence.luna_email import Status, notify_luna
 from daily_intelligence.report_state import ReportDeliveryStore
@@ -22,7 +22,7 @@ class LunaEmailTest(unittest.TestCase):
     """验证通知不改变日报状态，且同日同目标只提交一次。"""
 
     def setUp(self):
-        """准备临时账本、虚构配置和替代网络的 HTTPS 客户端。"""
+        """准备临时账本、虚构配置和替代网络的 SMTP 客户端。"""
         directory = temporary_directory(prefix="daily-intelligence-email-")
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "intelligence.db"
@@ -38,22 +38,21 @@ class LunaEmailTest(unittest.TestCase):
             "DI_EMAIL_ENABLED": "true",
             "DI_EMAIL_FROM": "from@example.invalid",
             "DI_EMAIL_TO": "to@example.invalid",
-            "DI_EMAIL_BREVO_API_KEY": "fake-key",
+            "DI_SMTP_HOST": "smtp.example.invalid",
+            "DI_SMTP_PORT": "465",
+            "DI_SMTP_SECURITY": "ssl",
+            "DI_SMTP_USERNAME": "login@example.invalid",
+            "DI_SMTP_PASSWORD": "fake",
         }
-        settings = patch("daily_intelligence.luna_email.load_project_settings", self.settings)
-        settings.start()
-        self.addCleanup(settings.stop)
-        http = patch("daily_intelligence.luna_email.HTTPSConnection")
-        self.http = http.start()
-        self.addCleanup(http.stop)
-        self.client = self.http.return_value
-        self.response = self.client.getresponse.return_value.__enter__.return_value
-        self.response.status = 201
-        self.response.read.return_value = b'{"messageId":"<test@example.invalid>"}'
-
-    def settings(self):
-        """只读取测试临时目录和虚构的进程变量，返回合并后的项目配置。"""
-        return load_project_settings(self.path.parent, self.env)
+        env = patch("daily_intelligence.luna_email.os", SimpleNamespace(
+            environ=self.env, getenv=self.env.get,
+        ))
+        env.start()
+        self.addCleanup(env.stop)
+        smtp = patch("daily_intelligence.luna_email.smtplib.SMTP_SSL")
+        self.smtp = smtp.start()
+        self.addCleanup(smtp.stop)
+        self.client = self.smtp.return_value
 
     def confirm(self):
         """模拟聊天正文与附件收到回执后的账本提交。"""
@@ -75,10 +74,10 @@ class LunaEmailTest(unittest.TestCase):
                 value = self.env.pop(name)
                 self.assertEqual(self.notify(), Status.PENDING)
                 self.env[name] = value
-        self.env["DI_EMAIL_CHAT_URL"] = "http://example.invalid"
+        self.env["DI_SMTP_SECURITY"] = "plain"
         self.assertEqual(self.notify(), Status.PENDING)
-        self.http.assert_not_called()
-        del self.env["DI_EMAIL_CHAT_URL"]
+        self.smtp.assert_not_called()
+        self.env["DI_SMTP_SECURITY"] = "ssl"
         self.assertEqual(self.notify(), Status.SENT)
 
     def test_requires_committed_sent(self):
@@ -90,7 +89,7 @@ class LunaEmailTest(unittest.TestCase):
         self.assertEqual(self.notify(), Status.UNCONFIRMED)
         self.db.connection.commit()
         self.assertEqual(notify_luna(self.path, DAY, "other"), Status.UNCONFIRMED)
-        self.http.assert_not_called()
+        self.smtp.assert_not_called()
 
     def test_once_and_minimal_content(self):
         """检查证书、收发地址、精简内容和恢复后的去重。"""
@@ -98,87 +97,41 @@ class LunaEmailTest(unittest.TestCase):
         self.env["DI_EMAIL_CHAT_URL"] = "https://example.invalid/chat"
         self.assertEqual(self.notify(), Status.SENT)
         self.assertEqual(self.notify(), Status.SENT)
-        self.http.assert_called_once()
-        self.assertEqual(self.http.call_args.args, ("api.brevo.com",))
-        self.assertEqual(self.http.call_args.kwargs["timeout"], 15)
-        context = self.http.call_args.kwargs["context"]
+        self.smtp.assert_called_once()
+        self.assertEqual(self.smtp.call_args.args, ("smtp.example.invalid", 465))
+        context = self.smtp.call_args.kwargs["context"]
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(context.check_hostname)
-        self.client.request.assert_called_once()
-        request = self.client.request.call_args
-        self.assertEqual(request.args, ("POST", "/v3/smtp/email"))
-        self.assertEqual(request.kwargs["headers"]["api-key"], "fake-key")
-        self.assertEqual(request.kwargs["headers"]["Content-Type"], "application/json")
-        self.assertEqual(json.loads(request.kwargs["body"]), {
-            "sender": {"email": self.env["DI_EMAIL_FROM"]},
-            "to": [{"email": self.env["DI_EMAIL_TO"]}],
-            "subject": "2026-12-14 日报已发布到 Luna",
-            "textContent": "2026-12-14（北京时间）日报已发布到 Luna\nhttps://example.invalid/chat",
-        })
-
-    def test_dotenv_recipient(self):
-        """收件地址取自临时 .env，进程中的已验证发件地址优先。"""
-        self.confirm()
-        del self.env["DI_EMAIL_TO"]
-        (self.path.parent / ".env").write_text(
-            "DI_EMAIL_TO=inbox@example.invalid\nDI_EMAIL_FROM=unused@example.invalid\n",
-            encoding="utf-8",
-        )
-        self.assertEqual(self.notify(), Status.SENT)
-        body = json.loads(self.client.request.call_args.kwargs["body"])
-        self.assertEqual(body["to"], [{"email": "inbox@example.invalid"}])
-        self.assertEqual(body["sender"]["email"], self.env["DI_EMAIL_FROM"])
+        self.client.login.assert_called_once_with("login@example.invalid", "fake")
+        self.client.send_message.assert_called_once()
+        message = self.client.send_message.call_args.args[0]
+        self.assertEqual(message["From"], self.env["DI_EMAIL_FROM"])
+        self.assertEqual(message["To"], self.env["DI_EMAIL_TO"])
+        self.assertFalse(message.is_multipart())
+        self.assertEqual(message.get_content(), "2026-12-14（北京时间）日报已发到 Luna\nhttps://example.invalid/chat\n")
 
     def test_retry_only_email(self):
-        """明确拒绝后可单独重试，不输出密钥或响应体，不修改日报。"""
+        """认证前断线和明确拒收后只重试邮件，原送达账本保持不变。"""
         self.confirm()
         before = self.store.result()
-        for code in (401, 429):
-            self.response.status = code
-            with self.assertLogs(level="WARNING") as logs:
-                self.assertEqual(self.notify(), Status.PENDING)
-            self.assertNotIn("fake-key", str(logs.output))
-            self.response.read.assert_not_called()
-        self.response.status = 201
+        self.smtp.side_effect = TimeoutError()
+        self.assertEqual(self.notify(), Status.PENDING)
+        self.smtp.side_effect = None
+        self.client.send_message.side_effect = [smtplib.SMTPDataError(554, b"rejected"), {}]
+        self.assertEqual(self.notify(), Status.PENDING)
         self.assertEqual(self.notify(), Status.SENT)
         self.assertEqual(self.store.result(), before)
-        self.assertEqual(self.client.request.call_count, 3)
-
-    def assert_unknown(self):
-        """检查结果不明时的持久状态与恢复调用次数。"""
-        self.confirm()
-        self.assertEqual(self.notify(), Status.UNKNOWN)
-        self.assertEqual(self.notify(), Status.UNKNOWN)
-        self.http.assert_called_once()
-        self.client.request.assert_called_once()
-        self.assertEqual(self.store.result()["delivery_status"], "sent")
+        self.assertEqual(self.client.send_message.call_count, 2)
 
     def test_uncertain_submission(self):
-        """超时可能发生在服务端接受之后。"""
-        self.client.request.side_effect = TimeoutError()
-        self.assert_unknown()
-
-    def test_disconnect(self):
-        """读响应时断开连接不能自动重发。"""
-        self.response.read.side_effect = ConnectionResetError()
-        self.assert_unknown()
-
-    def test_missing_message_id(self):
-        """缺少服务端消息标识不能标记成功。"""
-        self.response.read.return_value = b'{}'
-        self.assert_unknown()
-
-    def test_invalid_json(self):
-        """响应无法解析时不泄露原文。"""
-        self.response.read.return_value = b'private'
-        with self.assertLogs(level="WARNING") as logs:
-            self.assert_unknown()
-        self.assertNotIn("private", str(logs.output))
-
-    def test_gateway_error(self):
-        """网关错误无法排除上游已经受理。"""
-        self.response.status = 502
-        self.assert_unknown()
+        """提交时超时后保持待核实，不重新登录或提交。"""
+        self.confirm()
+        self.client.send_message.side_effect = TimeoutError()
+        self.assertEqual(self.notify(), Status.UNKNOWN)
+        self.assertEqual(self.notify(), Status.UNKNOWN)
+        self.smtp.assert_called_once()
+        self.client.send_message.assert_called_once()
+        self.assertEqual(self.store.result()["delivery_status"], "sent")
 
     def test_cloud_receipts_and_recovery(self):
         """即使本地已标记送达，也必须等云端确认全部回执，恢复时沿用相同键。"""
@@ -189,10 +142,10 @@ class LunaEmailTest(unittest.TestCase):
         for name in flags:
             incomplete = {**flags, name: False}
             self.assertEqual(after_luna_delivery(self.path, DAY, TARGET, **incomplete), "unconfirmed")
-        self.http.assert_not_called()
+        self.smtp.assert_not_called()
         for _ in range(2):
             self.assertEqual(after_luna_delivery(self.path, DAY, TARGET, **flags), "sent")
-        self.client.request.assert_called_once()
+        self.client.send_message.assert_called_once()
 
     def test_cloud_isolates_unexpected_failure(self):
         """通知模块异常不得传给日报重试逻辑或泄露异常内容。"""
