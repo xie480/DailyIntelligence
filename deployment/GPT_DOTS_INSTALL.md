@@ -51,3 +51,7 @@ reports/gpt-dots/<目标摘要>/<日期>/report.qq.md
 - 不创建定时任务，不修改 Hermes/QQ 行为或生产数据库。
 
 目标环境的真实搜索可用性、GPT DOTS Skill 加载、QQ/聊天附件能力需要独立验收。本地 Fake HTTP 测试不能代替这些验证。
+
+## Luna 可选邮件通知
+
+仅在正文和 Markdown 附件均确认送达、投递账本已提交后调用 [云端接线模板](luna_email_hook.py)。启用前请在运行日报的云端按 [163 邮箱部署与恢复说明](../docs/maintenance/daily-intelligence/2026-12-14-luna-email.md) 验证 TLS。默认关闭。

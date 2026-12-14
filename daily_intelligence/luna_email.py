@@ -6,6 +6,7 @@ from email.errors import MessageError
 from email.headerregistry import Address
 from email.message import EmailMessage
 from enum import Enum
+import logging
 import os
 from pathlib import Path
 import smtplib
@@ -76,9 +77,11 @@ def _submit(db: sqlite3.Connection, key: tuple[str, str]) -> Status:
             return _status(db, key)
         try:
             client.send_message(message)
-        except (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused):
+        except (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused) as exc:
+            logging.warning("Luna SMTP 信封拒收 (%s)", type(exc).__name__)
             result = Status.PENDING
         except smtplib.SMTPDataError as exc:
+            logging.warning("Luna SMTP DATA 响应码 %d", exc.smtp_code)
             result = Status.PENDING if 400 <= exc.smtp_code < 600 else Status.UNKNOWN
         except OSError:
             # DATA 可能已被接收，但最终回执在网络中丢失。
@@ -130,7 +133,8 @@ def notify_luna(database_path: Path, report_date: date, target: str) -> Status:
                 return state
             try:
                 return _submit(db, key)
-            except (KeyError, ValueError, OSError, MessageError):
+            except (KeyError, ValueError, OSError, MessageError) as exc:
+                logging.warning("Luna 邮件配置或 SMTP 异常 (%s)", type(exc).__name__)
                 # 配置、连接或认证失败时保留 pending。若已领取，沿用实际落盘状态。
                 return _status(db, key)
     except (sqlite3.Error, OSError):
