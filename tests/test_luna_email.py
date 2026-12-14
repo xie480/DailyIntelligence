@@ -132,3 +132,32 @@ class LunaEmailTest(unittest.TestCase):
         self.smtp.assert_called_once()
         self.client.send_message.assert_called_once()
         self.assertEqual(self.store.result()["delivery_status"], "sent")
+
+    def test_cloud_receipts_and_recovery(self):
+        """即使本地已标记送达，也必须等云端确认全部回执，恢复时沿用相同键。"""
+        from deployment.luna_email_hook import after_luna_delivery
+
+        self.confirm()
+        flags = dict(body_confirmed=True, attachment_confirmed=True, ledger_committed=True)
+        for name in flags:
+            incomplete = {**flags, name: False}
+            self.assertEqual(after_luna_delivery(self.path, DAY, TARGET, **incomplete), "unconfirmed")
+        self.smtp.assert_not_called()
+        for _ in range(2):
+            self.assertEqual(after_luna_delivery(self.path, DAY, TARGET, **flags), "sent")
+        self.client.send_message.assert_called_once()
+
+    def test_cloud_isolates_unexpected_failure(self):
+        """通知模块异常不得传给日报重试逻辑或泄露异常内容。"""
+        from deployment.luna_email_hook import after_luna_delivery
+
+        self.confirm()
+        with patch("daily_intelligence.luna_email.notify_luna", side_effect=RuntimeError("private")):
+            with self.assertLogs(level="ERROR") as logs:
+                result = after_luna_delivery(
+                    self.path, DAY, TARGET,
+                    body_confirmed=True, attachment_confirmed=True, ledger_committed=True,
+                )
+        self.assertEqual(result, "notification_error")
+        self.assertNotIn("private", str(logs.output))
+        self.assertEqual(self.store.result()["delivery_status"], "sent")
