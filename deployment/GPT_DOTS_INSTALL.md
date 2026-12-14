@@ -54,4 +54,4 @@ reports/gpt-dots/<目标摘要>/<日期>/report.qq.md
 
 ## Luna 可选邮件通知
 
-仅在正文和 Markdown 附件均确认送达、投递账本已提交后调用 [云端接线模板](luna_email_hook.py)。启用前请在运行日报的云端按 [163 邮箱部署与恢复说明](../docs/maintenance/daily-intelligence/2026-12-14-luna-email.md) 验证 TLS。默认关闭。
+仅在正文和 Markdown 附件均确认送达、投递账本已提交后调用 [云端接线模板](luna_email_hook.py)。启用前请在运行日报的云端按 [Brevo 发信与 163 收件说明](../docs/maintenance/daily-intelligence/2026-12-14-luna-email.md) 检查 HTTPS 可达性、Sender 与 API Key。默认关闭，不再使用 SMTP。
