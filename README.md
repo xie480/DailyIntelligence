@@ -94,7 +94,7 @@ python -m daily_intelligence --data-dir "E:\HermesData\daily-intelligence" --tim
 python -m daily_intelligence --data-dir "E:\HermesData\daily-intelligence" --timezone "Asia/Shanghai" report --run-start "2026-12-12T08:00:00+08:00" --target "gpt-dots:chat-id" --draft --json
 ```
 
-`--draft` 生成待核实候选和编辑事实的 `report.raw.json`，不领取日报投递状态。完成核实和中文编辑后，把 JSON 编辑映射传给同一个 `report` 入口：
+首次 `report --draft`（也可写作 `report --dry-run`）生成 `candidates.json`，不领取日报投递状态。完成核实和中文编辑后，把 JSON 编辑映射传给同一个 `report` 入口：
 
 ```powershell
 python -m daily_intelligence --data-dir "E:\HermesData\daily-intelligence" --timezone "Asia/Shanghai" report --run-start "2026-12-12T08:00:00+08:00" --target "gpt-dots:chat-id" --edits "E:\HermesData\daily-intelligence\config\report-edits.json" --json
@@ -155,6 +155,26 @@ DailyIntelligence/
 - `logs/daily-intelligence.log`：运行日志，不包含 Token。
 
 GitHub Token 只从现有进程环境变量或项目 `.env` 读取，不写入对话、源码、handoff、日志或样刊。仓库只提供 `.env.example`，不要提交真实凭证。
+
+## GitHub 热度发现
+
+每次正常运行 `collect-github` 都在原采集任务内执行以下查询。运行目录的 [sources.json](config/sources.example.json) 可分别设置 `github.trending` 和 `github.new_repos` 为 `false`。旧配置省略时两路都开启。
+
+| 入口 | 默认请求和候选预算 | 证据 |
+| --- | --- | --- |
+| 关键词 | 按现有 queries，每个查询默认 20 条 | 保留原 Search、Release 逻辑 |
+| [Trending daily](https://github.com/trending?since=daily) | 匿名请求全站网页 1 次，最多 25 个 | 卡片顺序 rank、daily、页面标出的 stars_today |
+| [近七天新仓](https://docs.github.com/en/search-github/searching-on-github/searching-for-repositories) | 认证 Search 最多 2 页，每页 30 条，最多 40 个 | 按累计 Stars 降序，以 created_at 复核 (启动时刻 − 168 小时, 启动时刻]，排除 fork、归档 |
+
+请求串行执行。两路新增预算互不挤占，不额外逐仓查 Release。API 沿用现有客户端，未配置 Token 时匿名访问，默认最多重试两次。合并后共用 README 上限（默认 15）。指定日报运行时间时，采集、导入和生成均传同一带时区的 `--run-start`，并显式指定数据目录与时区。省略时，采集使用命令实际启动时刻。
+
+按仓库 ID 合并，缺 ID 时按忽略大小写的 owner/repo 匹配。草稿的「GitHub 待选池」保留各入口的 `discoveries`、来源 URL、批次发现时间、可取得的创建时间和累计 Stars。榜单时间是本轮观测标记，不能据此断言首次上榜。Search 排序不代表涨幅。`snapshot_change` 给出两次采样的 start、end 和净变化 net，缺少基线时为空。
+
+待选池供编辑查 README 和官方演示。核实后的用途写入 handoff 的 projects，再按兴趣、具体体验和证据重排。窗口内的创建、Release、日榜观测或区间内净增长分别标注；单凭七天搜索命中不能把旧仓列为当期首发。72 小时内有原始时间的旧项目可单列补读。正式项目和 AI/Agent 新闻各自目标 10 条，补读与待选池均不占名额。
+
+CLI 输出每路原始数 fetched、合并后仍保有该来源的仓库数 retained 和错误类别 error。多路命中会分别计数，唯一总数看 merged。榜单结构异常记录 TrendingFormatError，Search 限流记录 HTTP 状态码，保留其他入口和成功页。部分失败写入 runs 的 partial 状态和错误摘要；所有入口失败且无结果时返回非零。已成功的同日采集仍幂等跳过。
+
+[Luna 云端接线与隔离验收](deployment/GPT_DOTS_INSTALL.md#luna-云端采集接线)说明如何复用现有排程和送达窗口。
 
 ## Hermes 与 GPT DOTS Skills
 

@@ -52,6 +52,23 @@ reports/gpt-dots/<目标摘要>/<日期>/report.qq.md
 
 目标环境的真实搜索可用性、GPT DOTS Skill 加载、QQ/聊天附件能力需要独立验收。本地 Fake HTTP 测试不能代替这些验证。
 
+## Luna 云端采集接线
+
+现有排程调用部署目录的 `run.py`。这个包装脚本不在源码仓库中。发布时同步 `source/daily_intelligence/`、`source/skills/daily-intelligence-gpt-dots/SKILL.md` 和 `source/skills/github-radar/SKILL.md`，保留运行数据、凭证和已有 sources.json。
+
+1. `run.py begin --scheduled-for ...` 继续处理早醒和已审稿复用。仅当需要新候选时，用返回的 `started` 作 RUN_START，`cutoff` 作 CUTOFF。区间为 (CUTOFF, RUN_START]，按原值传递，不按整点或自然日取整。
+2. 检查 `run.py github`。若调用本仓库 CLI，补传 `--run-start` 并保留 JSON 统计。若直接调 `GitHubCollector.collect` 或自行查询，改为下方采集命令，以便复用独立开关、合并、快照和运行状态。不要并行保留旧查询。沿用原数据目录、Python 环境和网络配置，允许访问 github.com 与 api.github.com。partial 时继续现有 RSS 与草稿流程。
+3. 两次 `run.py draft`、`run.py import`、`run.py final` 若转调通用 CLI，均传相同的 `--run-start "$RUN_START" --cutoff "$CUTOFF"`。若包装层直接创建 ReportRun，传入相同的 started 和 cutoff 字符串。保留 begin 返回的整数 window_hours，资格按两个精确时刻判断。无外部 cutoff 的本地项目窗口使用同目标上次 sent 的截稿时刻，首次无记录按 24 小时；通用新闻仍按原 24 小时规则。
+4. 若包装层自行写草稿，传空列表给 `select_edition(..., project_pool=pool)`，再将同一列表交给 `write_facts(..., project_pool=pool)`。保留「GitHub 待选池」供查证，正式编辑只读取选中栏目的 edit_id。两处都沿用 `data/delivery-ledger.json` 和 `data/project-exclusions/<日期>.json`，按仓库 ID 或规范化名称去重，保留原 URL 和事件检查。不要预先按关键词或总名额截断。
+5. 保持正文、附件确认和 `run.py commit` 顺序，邮件仍只在确认送达且账本提交后处理。无需新建任务、改排程或调整 SMTP。
+
+以下为源码目录下的隔离验收。TEST_DATA 必须指向空的测试目录，使用本次试跑的带时区时间。检查三路统计、草稿路径、待选池和各来源证据，再核对测试库中 feedback、report_deliveries 无新增。不要调用生产 begin、final、commit、delivery 或邮件命令。
+
+```bash
+python -B -m daily_intelligence --data-dir "$TEST_DATA" --timezone Asia/Shanghai collect-github --run-start "$RUN_START" --no-releases
+python -B -m daily_intelligence --data-dir "$TEST_DATA" --timezone Asia/Shanghai report --run-start "$RUN_START" --cutoff "$CUTOFF" --target preview --dry-run --json
+```
+
 ## Luna 可选邮件通知
 
 仅在正文和 Markdown 附件均确认送达、投递账本已提交后调用 [云端接线模板](luna_email_hook.py)。启用前请在运行日报的云端按 [163 邮箱部署与恢复说明](../docs/maintenance/daily-intelligence/2026-12-14-luna-email.md) 验证 TLS。默认关闭。
