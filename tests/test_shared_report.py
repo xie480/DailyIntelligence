@@ -1,18 +1,23 @@
 """用固定时钟和临时 SQLite 验收共享日报 CLI 的选稿与投递协议。"""
 
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
+from typing import Any
 import unittest
 from urllib.error import HTTPError
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from daily_intelligence.cli import main
 from daily_intelligence.collectors.creators import YouTubeClient
 from daily_intelligence.config import RuntimePaths
-from daily_intelligence.creator_service import CreatorAccountService
+from daily_intelligence.creator_service import (
+    CreatorAccountService,
+    CreatorUpdatesService,
+)
 from daily_intelligence.database import Database
 from daily_intelligence.handoff import import_handoff
 from tests.test_support import temporary_directory
@@ -21,6 +26,26 @@ from tests.test_support import temporary_directory
 NOW = datetime(2026, 12, 10, 4, tzinfo=timezone.utc)
 START = "2026-12-10T10:00:00+08:00"
 REPORT_DATE = "2026-12-10"
+SCHEDULED_FOR = "2026-12-10T09:00:00+08:00"
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+class ControllableClock:
+    """在 CLI 集成测试中推进模拟时钟而不实际等待。"""
+
+    def __init__(self, current: datetime) -> None:
+        """记录当前模拟时刻和 CLI 请求的等待时长。"""
+        self.current = current
+        self.sleeps: list[float] = []
+
+    def now(self, timezone_name: str) -> datetime:
+        """按 CLI 请求的时区返回当前模拟时刻。"""
+        return self.current.astimezone(ZoneInfo(timezone_name))
+
+    def sleep(self, seconds: float) -> None:
+        """推进模拟时钟，替代真实 sleep。"""
+        self.sleeps.append(seconds)
+        self.current += timedelta(seconds=seconds)
 
 
 class FakeResponse:
@@ -105,10 +130,127 @@ class SharedReportCLITestCase(unittest.TestCase):
         self.assertEqual(code, 0, (out, err))
         return json.loads(out)
 
+    def scheduled_report(
+        self,
+        clock: ControllableClock,
+        *args: str,
+    ) -> tuple[dict[str, Any], list[datetime | None]]:
+        """运行定时日报并记录实际传入采集器的窗口截止点。
+
+        参数：clock 为可推进的模拟时钟，args 为追加的 CLI 参数。
+        返回：CLI 报告 JSON 和采集器收到的窗口截止点列表。
+        """
+        window_ends: list[datetime | None] = []
+        original_collect = CreatorUpdatesService.collect
+
+        def capture_window_end(
+            service: CreatorUpdatesService,
+            window_end: datetime | None = None,
+            run_key: str | None = None,
+        ) -> Any:
+            """保存一次采集窗口终点后继续执行真实离线采集逻辑。"""
+            window_ends.append(window_end)
+            return original_collect(service, window_end=window_end, run_key=run_key)
+
+        with (
+            patch("daily_intelligence.cli.creator_now", side_effect=clock.now),
+            patch("daily_intelligence.cli.time.sleep", side_effect=clock.sleep),
+            patch(
+                "daily_intelligence.cli.CreatorUpdatesService.collect",
+                autospec=True,
+                side_effect=capture_window_end,
+            ),
+        ):
+            result = self.report("--scheduled-for", SCHEDULED_FOR, *args)
+        return result, window_ends
+
     def delivery(self, *args):
         """访问指定日报日期和聊天的本地投递状态。"""
         code, out, _ = self.call_cli("delivery", "--date", REPORT_DATE, "--target", "chat:test", *args)
         return code, json.loads(out)
+
+    def test_early_scheduled_report_waits_and_fixes_actual_window(self):
+        """08:59:47 的定时入口等到 09:00 后才固定采集窗口。"""
+        clock = ControllableClock(datetime(2026, 12, 10, 8, 59, 47, tzinfo=SHANGHAI))
+
+        result, window_ends = self.scheduled_report(clock)
+
+        self.assertEqual(clock.sleeps, [13.0])
+        self.assertEqual(result["report_date"], REPORT_DATE)
+        self.assertEqual(window_ends, [datetime(2026, 12, 10, 9, 0, tzinfo=SHANGHAI)])
+
+    def test_on_time_scheduled_report_starts_without_wait(self):
+        """09:00:00 通过 CLI 正常启动，不发生额外等待。"""
+        clock = ControllableClock(datetime(2026, 12, 10, 9, 0, tzinfo=SHANGHAI))
+
+        result, window_ends = self.scheduled_report(clock)
+
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(result["report_date"], REPORT_DATE)
+        self.assertEqual(window_ends, [datetime(2026, 12, 10, 9, 0, tzinfo=SHANGHAI)])
+
+    def test_scheduled_report_uses_plan_date_and_late_actual_start(self):
+        """09:05 的补跑保留计划日期，采集截止点使用实际启动时刻。"""
+        clock = ControllableClock(datetime(2026, 12, 10, 9, 5, tzinfo=SHANGHAI))
+
+        result, window_ends = self.scheduled_report(clock)
+
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(result["report_date"], REPORT_DATE)
+        self.assertEqual(window_ends, [datetime(2026, 12, 10, 9, 5, tzinfo=SHANGHAI)])
+
+    def test_manual_report_before_nine_does_not_enter_schedule_wait(self):
+        """不带计划时间的显式手动报告不触发定时等待分支。"""
+        clock = ControllableClock(datetime(2026, 12, 10, 8, 59, 47, tzinfo=SHANGHAI))
+        with (
+            patch("daily_intelligence.cli.creator_now", side_effect=clock.now),
+            patch("daily_intelligence.cli.time.sleep") as sleep,
+        ):
+            result = self.report()
+
+        sleep.assert_not_called()
+        self.assertEqual(result["report_date"], REPORT_DATE)
+
+    def test_scheduled_retry_reuses_pending_and_sent_report(self):
+        """重复场次复用待投递稿件，已 sent 的场次不能再次领取发送状态。"""
+        first_clock = ControllableClock(datetime(2026, 12, 10, 9, 0, tzinfo=SHANGHAI))
+        first, _ = self.scheduled_report(first_clock)
+        self.assertEqual(first["delivery_status"], "ready")
+
+        later_clock = ControllableClock(datetime(2026, 12, 10, 9, 5, tzinfo=SHANGHAI))
+        with (
+            patch("daily_intelligence.cli.creator_now", side_effect=later_clock.now),
+            patch("daily_intelligence.cli.time.sleep", side_effect=later_clock.sleep),
+            patch(
+                "daily_intelligence.cli.CreatorUpdatesService.collect",
+                autospec=True,
+                side_effect=AssertionError("重试必须复用待投递稿件"),
+            ),
+        ):
+            pending = self.report("--scheduled-for", SCHEDULED_FOR)
+
+        self.assertTrue(pending["reused"])
+        self.assertEqual(pending["delivery_status"], "ready")
+        self.assertEqual(pending["report_path"], first["report_path"])
+        self.assertEqual(self.delivery("--state", "sending")[0], 0)
+        self.assertEqual(self.delivery("--state", "sent")[0], 0)
+
+        sent_clock = ControllableClock(datetime(2026, 12, 10, 9, 6, tzinfo=SHANGHAI))
+        with (
+            patch("daily_intelligence.cli.creator_now", side_effect=sent_clock.now),
+            patch("daily_intelligence.cli.time.sleep", side_effect=sent_clock.sleep),
+            patch(
+                "daily_intelligence.cli.CreatorUpdatesService.collect",
+                autospec=True,
+                side_effect=AssertionError("已送达日报不能重新生成"),
+            ),
+        ):
+            duplicate = self.report("--scheduled-for", SCHEDULED_FOR)
+
+        self.assertTrue(duplicate["reused"])
+        self.assertEqual(duplicate["delivery_status"], "sent")
+        self.assertEqual(duplicate["report_path"], first["report_path"])
+        self.assertEqual(self.delivery("--state", "sending")[0], 1)
 
     def test_shared_preview_and_reviewed_retry(self):
         """预选不投递，审核后失败重试只读成稿，文件被修改时拒绝复用。"""

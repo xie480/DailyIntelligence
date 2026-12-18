@@ -59,6 +59,8 @@ python -m daily_intelligence --data-dir "E:\HermesData\daily-intelligence" --tim
 
 普通 Hermes handoff 可以省略 `--run-start`，但仍走相同的 `report` 选稿和编辑逻辑。`--target` 应在同一收件目标上保持稳定；省略时使用 `hermes:default`。GPT DOTS 和 Hermes 的 Skill 分别负责把 `report_path` 的中文正文完整展示，并附上 `report.zh-CN.md`；不能只发文件路径，也不能向用户发送 `report.raw.json`。
 
+外部定时调用 `report` 时，传入带时区的原计划时间，例如 `--scheduled-for "2026-12-18T09:00:00+08:00"`。该参数只识别 09:00 场次：执行器早醒时等待到计划时间，迟到时仍使用该场次日期；采集窗口截止点取等待结束后的实际启动时间。普通手动调用不传此参数，保持原有行为。本项目不创建或调整外部定时任务。
+
 ## 目录结构
 
 ```text

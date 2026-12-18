@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -35,6 +36,7 @@ from .database import Database
 from .handoff import import_handoff, load_handoff
 from .edition import collection_state, discovery, save_edition, select_edition, write_facts
 from .report_state import DELIVERY_TRANSITIONS, ReportDeliveryStore, ReportRun
+from .scheduling import wait_for_scheduled_report
 from .models import Item
 from .profile import InterestProfileStore
 from .recommendations import RecommendationEngine
@@ -317,6 +319,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="本次搜索运行开始时间（含时区）",
     )
     report_parser.add_argument(
+        "--scheduled-for",
+        dest="scheduled_for",
+        help="定时场次的原计划时间（含时区，业务时区为 09:00）",
+    )
+    report_parser.add_argument(
         "--draft", "--luna-draft", dest="report_draft", action="store_true",
         help="预选并导出待核实线索，不投递",
     )
@@ -477,6 +484,8 @@ def main(
     if report_start is not None:
         if not args.data_dir or not args.timezone:
             parser.error("指定 --run-start 时需要显式指定 --data-dir 和 --timezone")
+    if getattr(args, "scheduled_for", None) is not None and not args.timezone:
+        parser.error("指定 --scheduled-for 时需要显式指定 --timezone")
     if args.command in {"delivery", "luna-delivery"}:
         if not args.data_dir or not args.timezone:
             parser.error("delivery 需要显式指定 --data-dir 和 --timezone")
@@ -994,18 +1003,28 @@ def _report(
         )
     )
     try:
-        paths, database, profile = _runtime(args)
-        window_end = creator_now(
-            args.timezone,
-        )
-        report_date = (
-            date.fromisoformat(args.report_date)
-            if args.report_date
-            else _run_date(
-                args,
-                now=window_end,
+        scheduled_report_date: date | None = None
+        scheduled_for = getattr(args, "scheduled_for", None)
+        if scheduled_for is not None:
+            # 早醒时先等到计划时刻，再读取实际时钟固定本期窗口终点。
+            scheduled_report_date, window_end = wait_for_scheduled_report(
+                scheduled_for,
+                args.timezone,
+                now=creator_now,
+                sleep=time.sleep,
             )
-        )
+            if args.report_date and date.fromisoformat(args.report_date) != scheduled_report_date:
+                raise ValueError("--date 必须与 --scheduled-for 的计划日期相同")
+
+        paths, database, profile = _runtime(args)
+        if scheduled_for is None:
+            window_end = creator_now(args.timezone)
+        if args.report_date:
+            report_date = date.fromisoformat(args.report_date)
+        elif scheduled_report_date is not None:
+            report_date = scheduled_report_date
+        else:
+            report_date = _run_date(args, now=window_end)
         target = getattr(args, "report_target", None) or "hermes:default"
         report_store = ReportDeliveryStore(database, report_date, target)
         existing = report_store.result()
@@ -1018,7 +1037,12 @@ def _report(
             args.timezone,
             window_end,
         )
-        if report_run.started is not None and report_date != _run_date(args, now=window_end):
+        # 计划场次确定报告日期；显式 RUN_START 仍校验为本次实际运行的时间。
+        if (
+            report_run.started is not None
+            and scheduled_report_date is None
+            and report_date != _run_date(args, now=window_end)
+        ):
             raise ValueError("指定搜索运行时间时，只能首次生成当天日报")
         collection_status = collection_state(report_run, paths, database)
         engine = RecommendationEngine(database, profile)
