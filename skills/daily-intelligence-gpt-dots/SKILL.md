@@ -1,7 +1,7 @@
 ---
 name: daily-intelligence-gpt-dots
 description: 在 GPT DOTS 会话中检索核实技术原文，通过 Daily Intelligence 共用日报引擎生成、展示和附上中文日报。
-version: 2.0.0
+version: 2.1.0
 author: Daily Intelligence
 license: MIT
 platforms: [windows, linux, macos]
@@ -38,9 +38,10 @@ GPT DOTS 与 Hermes 共用同一套 Python 日报后端：项目/新闻独立选
 11. 在当前 GPT DOTS 会话中完整展示 `report.zh-CN.md` 正文，并附上同一成品文件。不要只发附件、文件路径或 `report.raw.json`。状态摘要留在正文末尾；日志和质量指标不要放入阅读版。
 12. 更新状态前确认消息实际显示/送达；结果不明确时保持 `sending` 并先核对会话。明确失败时标记 `failed` 后重试，仍复用同一版本。
 
-CLI 形式如下，所有路径、时区和标识由部署环境提供：
+以下命令使用部署环境提供的路径、时区和标识。Luna 的 `import-handoff` 和每次 `report` 还需传入 `--cutoff <CUTOFF>`，与 `begin` 返回的 `started` 配对。
 
 ```text
+python -m daily_intelligence --data-dir <DATA_DIR> --timezone <TIMEZONE> collect-github --run-start <RUN_START>
 python -m daily_intelligence --data-dir <DATA_DIR> --timezone <TIMEZONE> report --run-start <RUN_START> --target <TARGET> --draft --json
 python -m daily_intelligence --data-dir <DATA_DIR> --timezone <TIMEZONE> import-handoff --file <HANDOFF_PATH> --run-start <RUN_START>
 python -m daily_intelligence --data-dir <DATA_DIR> --timezone <TIMEZONE> report --run-start <RUN_START> --target <TARGET> --edits <EDITS_PATH> --json
