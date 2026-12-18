@@ -11,9 +11,10 @@ import ssl
 import time
 from collections import OrderedDict
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
+from http.client import HTTPException
 from math import isfinite
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
@@ -28,7 +29,7 @@ from urllib.request import (
     proxy_bypass,
 )
 
-from ..deduplication import deduplicate_items
+from ..deduplication import merge_repositories
 from ..config import load_project_settings
 from ..models import Item
 
@@ -43,6 +44,17 @@ DEFAULT_ETAG_CACHE_SIZE = 128
 MAX_RETRIES_HARD_LIMIT = 5
 README_MAX_CHARS = 12000
 DEFAULT_README_LIMIT = 15
+TRENDING_URL = "https://github.com/trending?since=daily"
+TRENDING_LIMIT = 25
+NEW_REPO_LIMIT = 40
+NEW_REPO_PAGES = 2
+NEW_REPO_PAGE_SIZE = 30
+NEW_REPO_DAYS = 7
+REPOSITORY_PATH = re.compile(r"/[\w-]+/[\w.-]+", re.ASCII)
+
+
+class TrendingFormatError(ValueError):
+    """标识榜单卡片缺失、截断或结构变化，区别于网络失败。"""
 
 
 def _redact_text(
@@ -338,6 +350,7 @@ class _TrendingParser(HTMLParser):
         self.cards: list[dict[str, Any]] = []
         self.current: dict[str, Any] | None = None
         self.active_field: str | None = None
+        self.in_heading = False
 
     def handle_starttag(
         self,
@@ -350,9 +363,11 @@ class _TrendingParser(HTMLParser):
             (attributes.get("class") or "").split()
         )
         if tag == "article" and "Box-row" in classes:
+            if self.current is not None:
+                raise TrendingFormatError()
             self.current = {
                 "href": "",
-                "title": "",
+                "total": "",
                 "description": "",
                 "language": "",
                 "stats": [],
@@ -361,9 +376,13 @@ class _TrendingParser(HTMLParser):
             return
         if self.current is None:
             return
-        if tag == "a" and attributes.get("href", "").startswith("/"):
-            self.current["href"] = attributes["href"]
-            self.active_field = "title"
+        href = attributes.get("href") or ""
+        if tag == "h2":
+            self.in_heading = True
+        elif tag == "a" and self.in_heading and REPOSITORY_PATH.fullmatch(href):
+            self.current["href"] = href
+        elif tag == "a" and href == self.current["href"] + "/stargazers":
+            self.active_field = "total"
         elif tag == "p":
             self.active_field = "description"
         elif tag == "span" and attributes.get("itemprop") == "programmingLanguage":
@@ -376,6 +395,8 @@ class _TrendingParser(HTMLParser):
         tag: str,
     ) -> None:
         """结束字段或保存完整仓库卡片。"""
+        if tag == "h2":
+            self.in_heading = False
         if tag in {
             "a",
             "p",
@@ -496,6 +517,17 @@ class GitHubClient:
             str,
             tuple[str | None, dict[str, Any]],
         ] = OrderedDict()
+
+    def trending_html(self) -> str:
+        """仅访问固定 daily 页面，复用代理与超时，网页请求不带 API 凭证。"""
+        request = Request(TRENDING_URL, headers={"User-Agent": DEFAULT_USER_AGENT})
+        with self.opener(request, timeout=self.timeout) as response:
+            status = _response_status(response)
+            if status and status != 200:
+                raise GitHubAPIError(status, "Trending HTTP error")
+            if _response_url(response) not in (None, TRENDING_URL):
+                raise TrendingFormatError()
+            return response.read().decode("utf-8")
 
     def get_json(
         self,
@@ -1033,51 +1065,113 @@ class GitHubCollector:
         include_releases: bool = True,
         enrich_readme: bool = False,
         readme_limit: int = DEFAULT_README_LIMIT,
+        *,
+        run_at: datetime | None = None,
+        trending: bool = False,
+        new_repos: bool = False,
     ) -> list[Item]:
-        """执行查询、去重并按上限补充入选项目的 README。"""
-        query_list = list(
-            queries
-            or [
-                {
-                    "name": "AI Agent",
-                    "query": "topic:agent",
-                }
-            ]
-        )
-        collected: list[Item] = []
-        release_cache: dict[
-            str,
-            dict[str, Any] | None,
-        ] = {}
-        for query_config in query_list:
-            query_name = str(
-                query_config.get("name")
-                or query_config.get("query")
-                or "github"
-            )
-            query = str(query_config.get("query") or query_name)
-            payload = self.client.get_json(
-                "/search/repositories"
-                f"?q={self._quote_query(query)}"
-                f"&sort=updated&order=desc&per_page={per_page}"
-            )
-            for repository in payload.get("items", []):
-                item = self._repository_to_item(
-                    repository,
-                    query_name,
-                    query_config.get("section"),
-                    include_releases,
-                    release_cache,
-                )
-                if item:
+        """按本轮时间独立采集已启用的入口，返回合并列表，分路统计保存在 stats。"""
+        end = (run_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        query_list = list(queries or [{"name": "AI Agent", "query": "topic:agent"}])
+        self.stats: dict[str, dict] = {}
+        collected = []
+        routes = {"keyword": self._keywords(query_list, per_page, include_releases)}
+        if trending:
+            routes["trending"] = self._trending()
+        if new_repos:
+            routes["new_repos"] = self._new_repositories(end)
+
+        for route, stream in routes.items():
+            stats = self.stats[route] = dict(fetched=0, retained=0, error=None)
+            try:
+                for item, url in stream:
+                    evidence = dict(route=route, url=url, discovered_at=end.isoformat(),
+                                    created_at=item.metadata.get("created_at"), stars=item.stars)
+                    if route == "trending":
+                        for key in ("rank", "window", "stars_today"):
+                            evidence[key] = item.metadata[key]
+                    item.metadata["discoveries"] = [evidence]
                     collected.append(item)
-        unique_items = deduplicate_items(collected)
-        if not enrich_readme:
-            return unique_items
-        return self._enrich_readmes(
-            unique_items,
-            readme_limit=readme_limit,
-        )
+            except HTTPError as error:
+                stats["error"] = f"HTTP {error.code}"
+                error.close()
+            except GitHubNetworkError as error:
+                stats["error"] = error.category
+            except (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError) as error:
+                # 上游可能回显请求内容。仅记录类别，保留失败前已产出的页面。
+                stats["error"] = type(error).__name__
+
+        items = merge_repositories(collected)
+        for item in items:
+            for route in {entry["route"] for entry in item.metadata["discoveries"]}:
+                self.stats[route]["retained"] += 1
+        if enrich_readme:
+            return self._enrich_readmes(items, readme_limit)
+        return items
+
+    def _keywords(self, queries: list[dict], per_page: int, releases: bool) -> Iterable[tuple[Item, str]]:
+        """按原查询和 Release 预算逐条返回仓库与来源地址。"""
+        cache = {}
+        for config in queries:
+            name = str(config.get("name") or config.get("query") or "github")
+            query = str(config.get("query") or name)
+            path = (f"/search/repositories?q={self._quote_query(query)}"
+                    f"&sort=updated&order=desc&per_page={per_page}")
+            for repo in self._search(path, "keyword"):
+                item = self._repository_to_item(repo, name, config.get("section"), releases, cache)
+                if item:
+                    yield item, GITHUB_API_URL + path
+
+    def _search(self, path: str, route: str) -> list[dict]:
+        """统计指定入口 API 原始返回数，标记上游未完成的搜索。"""
+        payload = self.client.get_json(path)
+        rows = payload["items"]
+        if not isinstance(rows, list):
+            raise ValueError("无效的 Search 响应")
+        self.stats[route]["fetched"] += len(rows)
+        if payload.get("incomplete_results"):
+            self.stats[route]["error"] = "incomplete_results"
+        return rows
+
+    def _trending(self) -> Iterable[tuple[Item, str]]:
+        """截取全站 daily 榜前排，不以兴趣或关键词预筛。"""
+        cards = self.parse_trending_html(self.client.trending_html())
+        self.stats["trending"]["fetched"] = len(cards)
+        for item in cards[:TRENDING_LIMIT]:
+            yield item, TRENDING_URL
+
+    def _new_repositories(self, end: datetime) -> Iterable[tuple[Item, str]]:
+        """串行查询过去七天创建的仓库，按 UTC 精确校验左开右闭区间。"""
+        start = end - timedelta(days=NEW_REPO_DAYS)
+        query = (f"created:{start:%Y-%m-%dT%H:%M:%SZ}..{end:%Y-%m-%dT%H:%M:%SZ}"
+                 " archived:false fork:false")
+        seen = set()
+        for page in range(1, NEW_REPO_PAGES + 1):
+            path = (f"/search/repositories?q={self._quote_query(query)}"
+                    f"&sort=stars&order=desc&per_page={NEW_REPO_PAGE_SIZE}&page={page}")
+            rows = self._search(path, "new_repos")
+            for repo in rows:
+                if repo.get("archived") or repo.get("fork"):
+                    continue
+                try:
+                    created = datetime.fromisoformat(repo.get("created_at") or "")
+                except (TypeError, ValueError):
+                    self.stats["new_repos"]["error"] = "invalid_created_at"
+                    continue
+                if created.tzinfo is None or not start < created <= end:
+                    continue
+                item = self._repository_to_item(repo, "New repositories", "github_hot", False)
+                if not item:
+                    continue
+                key = item.external_id or item.repo_full_name.casefold()
+                if key in seen:
+                    continue
+                seen.add(key)
+                yield item, GITHUB_API_URL + path
+                if len(seen) >= NEW_REPO_LIMIT:
+                    return
+            if len(rows) < NEW_REPO_PAGE_SIZE:
+                break
 
     def _enrich_readmes(
         self,
@@ -1220,24 +1314,23 @@ class GitHubCollector:
         parser.feed(html)
         parser.close()
         items: list[Item] = []
-        for card in parser.cards:
-            href = str(card.get("href") or "").strip()
-            if not href.startswith("/"):
-                continue
-            full_name = href.strip("/").removesuffix(".git")
-            if "/" not in full_name:
-                continue
-            stats = " ".join(card.get("stats") or [])
-            total_stars = _parse_stat(
-                stats,
-                r"([\d,]+)\s+stars(?!\s+today)",
-            )
-            stars_today = _parse_stat(
-                stats,
-                r"([\d,]+)\s+stars\s+today",
-            )
+        if not parser.cards or parser.current is not None:
+            raise TrendingFormatError()
+        for rank, card in enumerate(parser.cards, start=1):
+            if not card["href"]:
+                raise TrendingFormatError()
+            full_name = card["href"].strip("/")
+            stats = " ".join(card["stats"])
+            total_stars = _parse_stat(card["total"], r"^\s*([\d,]+)\s*$")
+            if total_stars is None:
+                total_stars = _parse_stat(stats, r"([\d,]+)\s+stars?\b(?!\s+today)")
+            stars_today = _parse_stat(stats, r"([\d,]+)\s+stars?\s+today\b")
+            if stars_today is None:
+                raise TrendingFormatError()
             metadata = {
                 "section": "github_hot",
+                "rank": rank,
+                "window": "daily",
                 "stars_today": stars_today,
                 "source_type": "trending_html",
             }
@@ -1263,7 +1356,7 @@ class GitHubCollector:
                     metadata=metadata,
                 )
             )
-        return deduplicate_items(items)
+        return items
 
     def _repository_to_item(
         self,
@@ -1279,7 +1372,7 @@ class GitHubCollector:
         """把 GitHub 仓库 JSON 转成统一项目模型。"""
         full_name = str(repository.get("full_name") or "").strip()
         html_url = str(repository.get("html_url") or "").strip()
-        if not full_name or not html_url:
+        if not REPOSITORY_PATH.fullmatch("/" + full_name) or not html_url:
             return None
         latest_release: dict[str, Any] | None = None
         if include_releases:
@@ -1333,7 +1426,7 @@ class GitHubCollector:
             metadata["latest_release"] = latest_release
         return Item(
             item_type="github",
-            external_id=str(repository.get("id") or full_name),
+            external_id=str(repository["id"]) if repository.get("id") else None,
             title=full_name,
             url=html_url,
             source="GitHub Search API",
@@ -1350,7 +1443,7 @@ class GitHubCollector:
             category=query_name,
             language=repository.get("language"),
             repo_full_name=full_name,
-            stars=int(repository.get("stargazers_count") or 0),
+            stars=int(repository["stargazers_count"]) if "stargazers_count" in repository else None,
             forks=int(repository.get("forks_count") or 0),
             metadata=metadata,
         )
@@ -1413,15 +1506,15 @@ def _clean_readme_text(
 def _parse_stat(
     value: str,
     pattern: str,
-) -> int:
-    """从 Trending 统计文本中提取整数，缺失时返回零。"""
+) -> int | None:
+    """从 Trending 统计文本中提取整数，缺失时保留未知。"""
     match = re.search(
         pattern,
         value,
         flags=re.IGNORECASE,
     )
     if not match:
-        return 0
+        return None
     return int(
         match.group(1).replace(
             ",",

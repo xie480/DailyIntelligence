@@ -139,6 +139,33 @@ def deduplicate_urls(
     return result
 
 
+def merge_repositories(items: Iterable["Item"]) -> list["Item"]:
+    """按仓库 ID 合并入口证据，无 ID 的卡片按 owner/repo 关联，避免标题相似误合并。"""
+    rows = list(items)
+    # 先索引所有别名，使没有 ID 的榜单记录不受输入顺序或仓库改名影响。
+    aliases = {
+        row.repo_full_name.casefold(): row.external_id
+        for row in rows if row.external_id
+    }
+    merged = {}
+    for row in rows:
+        name = row.repo_full_name.casefold()
+        key = row.external_id or aliases.get(name, name)
+        previous = merged.get(key)
+        if previous is None:
+            merged[key] = row
+            continue
+        preferred = previous if previous.external_id or not row.external_id else row
+        metadata = {**row.metadata, **previous.metadata}
+        metadata["discoveries"] = previous.metadata["discoveries"] + row.metadata["discoveries"]
+        merged[key] = preferred.with_updates(
+            metadata=metadata,
+            stars=previous.stars if previous.stars is not None else row.stars,
+            summary=previous.summary or row.summary,
+        )
+    return list(merged.values())
+
+
 def deduplicate_items(
     items: Iterable["Item"],
     similarity_threshold: float | None = 0.86,
