@@ -36,3 +36,8 @@ Thumbs.db
 Desktop.ini
 
 .codex
+
+# GPT DOTS Skill 的图标随 Skill 一起分发。
+!skills/daily-intelligence-gpt-dots/
+!skills/daily-intelligence-gpt-dots/assets/
+!skills/daily-intelligence-gpt-dots/assets/icon.png

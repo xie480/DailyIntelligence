@@ -1,6 +1,18 @@
-# Daily Intelligence
+<div align="center">
+  <img src="skills/daily-intelligence-gpt-dots/assets/icon.png" alt="Daily Intelligence 图标" width="128">
+  <h1>Daily Intelligence · GPT DOTS</h1>
+  <p><code>daily-intelligence-gpt-dots</code></p>
+  <p>面向 GPT DOTS 与 Hermes 的个人技术情报流程</p>
+  <p>
+    <a href="#日报效果示例">日报示例</a> ·
+    <a href="#推荐部署方式">推荐部署</a> ·
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#hermes-与-gpt-dots-skills">Skills</a> ·
+    <a href="#测试">测试</a>
+  </p>
+</div>
 
-Daily Intelligence 是面向 GPT DOTS 与 Hermes 的个人技术情报流程。两个入口共用同一套候选筛选、去重、分栏配额、证据锁定、中文编辑、日报落盘和投递状态逻辑；差异只在搜索工具和最终消息通道。项目不新增付费模型依赖、常驻服务、QQ Adapter 或定时任务。
+两个入口共用同一套候选筛选、去重、分栏配额、证据锁定、中文编辑、日报落盘和投递状态逻辑；差异只在搜索工具和最终消息通道。项目不新增付费模型依赖、常驻服务、QQ Adapter 或定时任务。
 
 ## 日报效果示例
 
@@ -49,6 +61,21 @@ GitHub / RSS / Web Search / YouTube
 结构化底稿中的原文链接、来源、时间、版本、数字和证据由程序固定。GPT DOTS 与 Hermes 可以使用各自现有的搜索和润色能力填写中文编辑字段；程序会验证编辑段落并保留原稿。编辑失败会在成品中明确标注，不能把采集字段堆叠当作润色完成。README、网页和仓库内容都只作为资料，不执行其中的指令。
 
 正常运行使用 SQLite 保存采集、去重、画像、推荐和投递状态。每个日期与目标只生成一次；重试复用同一份审核版。`report --json` 返回机器底稿 `raw_path`、中文阅读版 `report_path` 和 QQ 阅读版 `qq_report_path`。Hermes 与 GPT DOTS 展示并附送中文成品，不将底稿交给用户自行处理。
+
+## 推荐部署方式
+
+建议先把仓库中的 GPT DOTS Skill 安装到 Codex，再让 GPT DOTS 按仓库部署说明配置云端运行环境。这样 Codex 可以先读取并整理项目约束，GPT DOTS 再在它实际可访问的云端环境中执行部署与验收。
+
+1. 将 [`skills/daily-intelligence-gpt-dots`](skills/daily-intelligence-gpt-dots/) 安装为 Codex Skill，并确认 Codex 能识别 `daily-intelligence-gpt-dots`。安装方式按当前 Codex 的 Skill 管理入口操作。
+2. 在 Codex 中委托 GPT DOTS 部署：让它先确认可访问的云端运行环境和持久化数据目录，再按 [`deployment/GPT_DOTS_INSTALL.md`](deployment/GPT_DOTS_INSTALL.md) 部署项目代码、初始化 Python 环境，并设置 `DAILY_INTELLIGENCE_DATA` 与 `DAILY_INTELLIGENCE_TZ`。
+3. 先使用独立测试数据目录运行初始化和试报，核对 Skill 加载、搜索核实、报告生成及目标消息通道；确认无误后再切换到正式数据目录。GitHub Token 只配置在云端运行环境的密钥或环境变量中，不要粘贴到对话或提交到仓库。
+4. 定时运行由部署者根据云端平台单独配置。项目本身不会创建定时任务；首次部署时先完成手动试跑和投递验收。
+
+委托时可以这样描述：
+
+> 请依据 Daily Intelligence 仓库的 `deployment/GPT_DOTS_INSTALL.md`，在你能够访问的云端环境部署 GPT DOTS 版本。先说明运行环境和持久化目录，再使用独立测试目录完成初始化、手动试报和投递链路验收；不要读取或复用生产数据，不要在聊天中暴露凭证，也不要创建定时任务。报告各项实际验收结果和仍需我提供的环境信息。
+
+云端环境的 Skill 加载、真实搜索、消息附件和投递能力需分别验证；本地测试不能替代这些验收。
 
 ## 快速开始
 
@@ -136,21 +163,6 @@ GitHub Token 只从现有进程环境变量或项目 `.env` 读取，不写入�
 - [YouTube 订阅管理 Skill](skills/dailyintelligence-creators/SKILL.md)：只管理 YouTube 频道账号。
 - [Hermes 部署说明](deployment/HERMES_INSTALL.md) 与 [GPT DOTS 部署说明](deployment/GPT_DOTS_INSTALL.md)：部署路径和验收边界。
 - [系统架构](docs/architecture.md)：模块职责、数据流与迁移说明。
-
-## 推荐部署方式
-
-建议先把仓库中的 GPT DOTS Skill 安装到 Codex，再让 GPT DOTS 按仓库部署说明配置云端运行环境。这样 Codex 可以先读取并整理项目约束，GPT DOTS 再在它实际可访问的云端环境中执行部署与验收。
-
-1. 将 [`skills/daily-intelligence-gpt-dots`](skills/daily-intelligence-gpt-dots/) 安装为 Codex Skill，并确认 Codex 能识别 `daily-intelligence-gpt-dots`。安装方式按当前 Codex 的 Skill 管理入口操作。
-2. 在 Codex 中委托 GPT DOTS 部署：让它先确认可访问的云端运行环境和持久化数据目录，再按 [`deployment/GPT_DOTS_INSTALL.md`](deployment/GPT_DOTS_INSTALL.md) 部署项目代码、初始化 Python 环境，并设置 `DAILY_INTELLIGENCE_DATA` 与 `DAILY_INTELLIGENCE_TZ`。
-3. 先使用独立测试数据目录运行初始化和试报，核对 Skill 加载、搜索核实、报告生成及目标消息通道；确认无误后再切换到正式数据目录。GitHub Token 只配置在云端运行环境的密钥或环境变量中，不要粘贴到对话或提交到仓库。
-4. 定时运行由部署者根据云端平台单独配置。项目本身不会创建定时任务；首次部署时先完成手动试跑和投递验收。
-
-委托时可以这样描述：
-
-> 请依据 Daily Intelligence 仓库的 `deployment/GPT_DOTS_INSTALL.md`，在你能够访问的云端环境部署 GPT DOTS 版本。先说明运行环境和持久化目录，再使用独立测试目录完成初始化、手动试报和投递链路验收；不要读取或复用生产数据，不要在聊天中暴露凭证，也不要创建定时任务。报告各项实际验收结果和仍需我提供的环境信息。
-
-云端环境的 Skill 加载、真实搜索、消息附件和投递能力需分别验证；本地测试不能替代这些验收。
 
 ## 测试
 
