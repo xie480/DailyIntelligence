@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 
@@ -15,6 +16,22 @@ RECOMMENDATION_COOLDOWN_DAYS = 30
 SIGNIFICANT_STAR_GROWTH = 100
 EXPLORATION_IMPORTANCE_THRESHOLD = 85
 EXPLORATION_MIN_LIMIT = 2
+AI_SIGNAL = re.compile(r"\b(?:ai|llms?|agents?|generative|gpt|multimodal)\b|人工智能|大模型|智能体", re.I)
+TRIAL_SIGNAL = re.compile(r"\b(?:demo|playground|interactive|try it|quick ?start|live preview)\b|体验|演示|试用", re.I)
+TRIAL_BONUS = 18
+AI_USE_BONUS = 30
+PROJECT_INTEREST_CAP = 45.0
+
+
+def project_signals(item: dict) -> tuple[bool, bool, bool]:
+    """从仓库原文和核稿证据识别 AI、体验入口和已核实用途，不限定应用领域。"""
+    meta = item["metadata"]
+    analysis = meta.get("project_analysis") or {}
+    text = " ".join([item["summary"], " ".join(meta.get("topics") or []),
+                     (meta.get("readme") or {}).get("content", "")])
+    verified = bool(analysis.get("use_cases") and analysis.get("evidence_urls"))
+    trial = verified or bool(TRIAL_SIGNAL.search(text))
+    return bool(AI_SIGNAL.search(text)), trial, verified
 
 
 class RecommendationEngine:
@@ -69,12 +86,14 @@ class RecommendationEngine:
                 profile,
             ):
                 continue
-            score, matched_interests = self._score_item(
+            score, matched_interests, relevant = self._score_item(
                 item,
                 profile,
                 current,
             )
             result = dict(item)
+            if item["metadata"].get("discoveries"):
+                result["project_relevant"] = relevant
             result["recommendation_score"] = round(
                 score,
                 2,
@@ -168,15 +187,15 @@ class RecommendationEngine:
         item: dict[str, Any],
         profile: dict[str, Any],
         current: datetime,
-    ) -> tuple[float, list[str]]:
-        """按关键词、权重、时效和社区活跃度计算分数。"""
+    ) -> tuple[float, list[str], bool]:
+        """按画像、体验和时效返回分数、兴趣词和项目相关性。"""
         metadata = item.get("metadata") or {}
         searchable = " ".join(
             str(value)
             for value in (
                 item.get("title"),
                 item.get("summary"),
-                item.get("category"),
+                None if metadata.get("discoveries") else item.get("category"),
                 item.get("repo_full_name"),
                 " ".join(metadata.get("topics") or []),
                 item.get("language"),
@@ -199,6 +218,16 @@ class RecommendationEngine:
             ):
                 score += 10.0 + float(weight) * 0.35
                 matched.append(interest)
+        relevant = True
+        if metadata.get("discoveries"):
+            # 同一项目命中多项通用开发标签时，不让重复词权压过具体用法。
+            score = min(score, PROJECT_INTEREST_CAP)
+            ai, trial, verified = project_signals(item)
+            relevant = ai or verified
+            if trial:
+                score += TRIAL_BONUS
+            if (ai and trial) or verified:
+                score += AI_USE_BONUS
         target = str(
             item.get("repo_full_name")
             or item.get("url")
@@ -267,7 +296,7 @@ class RecommendationEngine:
         source = str(item.get("source") or "").casefold()
         if "official" in source:
             score += 5.0
-        return score, matched
+        return score, matched, relevant or bool(matched)
 
     def _reserve_exploration_slot(
         self,
@@ -359,8 +388,19 @@ class RecommendationEngine:
         )
         fresh_release = bool(
             published
-            and current - published <= timedelta(days=7)
+            and current - timedelta(days=7) <= published <= current
         )
+        if item["metadata"].get("discoveries"):
+            # 昨天已经写过的 Release 和跨越上次推荐的累计增长不能每天解除冷却。
+            last = self._parse_datetime(self.database.last_recommended_at(item["id"]))
+            change = item["metadata"].get("snapshot_change") or {}
+            start = self._parse_datetime(change.get("start"))
+            end = self._parse_datetime(change.get("end"))
+            return bool(last and (
+                (fresh_release and published > last)
+                or (start and end and last <= start < end <= current
+                    and change["net"] >= SIGNIFICANT_STAR_GROWTH)
+            ))
         repo_name = str(
             item.get("repo_full_name")
             or ""

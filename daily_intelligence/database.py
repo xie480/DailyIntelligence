@@ -114,6 +114,10 @@ class Database:
                 ON items(published_at);
             CREATE INDEX IF NOT EXISTS idx_items_repo_full_name
                 ON items(repo_full_name);
+            CREATE INDEX IF NOT EXISTS idx_items_github_id
+                ON items(external_id) WHERE item_type = 'github';
+            CREATE INDEX IF NOT EXISTS idx_items_github_name
+                ON items(repo_full_name COLLATE NOCASE) WHERE item_type = 'github';
             CREATE INDEX IF NOT EXISTS idx_items_fingerprint
                 ON items(fingerprint);
 
@@ -126,6 +130,9 @@ class Database:
                 created_at TEXT NOT NULL,
                 UNIQUE(repo_full_name, snapshot_date)
             );
+
+            CREATE INDEX IF NOT EXISTS idx_snapshots_name
+                ON repo_snapshots(repo_full_name COLLATE NOCASE);
 
             CREATE TABLE IF NOT EXISTS feedback (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -288,6 +295,37 @@ class Database:
             )
             self.connection.execute("DROP TABLE luna_reports")
 
+    def _match_repository(self, item: Item) -> tuple[Item, str]:
+        """用仓库 ID 的稳定 API 地址作唯一键，改名时保留本地行号，旧名称可被新 ID 复用。"""
+        row = self.connection.execute(
+            """
+            SELECT id, external_id, normalized_url, metadata_json FROM items
+            WHERE item_type = 'github' AND (
+                external_id = ? OR
+                (repo_full_name = ? COLLATE NOCASE AND
+                 (? IS NULL OR external_id IS NULL OR instr(external_id, '/') > 0))
+            )
+            ORDER BY external_id = ? DESC, updated_at DESC, id DESC LIMIT 1
+            """,
+            (item.external_id, item.repo_full_name, item.external_id, item.external_id),
+        ).fetchone()
+        previous_id = (row["external_id"] or "") if row else ""
+        repo_id = item.external_id or (previous_id if previous_id.isdigit() else None)
+        normalized_url = (f"https://api.github.com/repositories/{repo_id}" if repo_id
+                          else normalize_url(item.url).casefold())
+        if not row:
+            return item, normalized_url
+        if normalized_url != row["normalized_url"]:
+            self.connection.execute("UPDATE items SET normalized_url = ? WHERE id = ?",
+                                    (normalized_url, row["id"]))
+        # 榜单不提供创建时间和 ID，不能因此抹掉先前已查到的稳定信息。
+        previous = json.loads(row["metadata_json"])
+        metadata = dict(item.metadata)
+        for key in ("created_at", "homepage", "topics", "project_analysis", "latest_release"):
+            if key in previous and key not in metadata:
+                metadata[key] = previous[key]
+        return item.with_updates(external_id=repo_id, metadata=metadata), normalized_url
+
     def upsert_item(
         self,
         item: Item,
@@ -299,12 +337,10 @@ class Database:
             item.content or item.summary,
         )
         current_time = now_iso()
-        metadata_json = json.dumps(
-            item.metadata,
-            ensure_ascii=False,
-            sort_keys=True,
-        )
         with self.transaction():
+            if item.item_type == "github" and item.repo_full_name:
+                item, normalized_url = self._match_repository(item)
+            metadata_json = json.dumps(item.metadata, ensure_ascii=False, sort_keys=True)
             self.connection.execute(
                 """
                 INSERT INTO items (
@@ -422,7 +458,7 @@ class Database:
             """
             SELECT id, summary, content, metadata_json
             FROM items
-            WHERE item_type = 'github' AND repo_full_name = ?
+            WHERE item_type = 'github' AND repo_full_name = ? COLLATE NOCASE
             """,
             (repository,),
         ).fetchall()
@@ -1052,6 +1088,7 @@ class Database:
         snapshot_date: str,
         stars: int,
         forks: int,
+        observed_at: str | None = None,
     ) -> None:
         """保存或更新一个仓库的每日 Star/Fork 快照。"""
         with self.transaction():
@@ -1063,16 +1100,31 @@ class Database:
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(repo_full_name, snapshot_date) DO UPDATE SET
                     stars = excluded.stars,
-                    forks = excluded.forks
+                    forks = excluded.forks,
+                    created_at = excluded.created_at
                 """,
                 (
                     repo_full_name,
                     snapshot_date,
                     stars,
                     forks,
-                    now_iso(),
+                    observed_at or now_iso(),
                 ),
             )
+
+    def snapshot_change(self, name: str, end: datetime, stars: int) -> dict | None:
+        """用最近的更早快照与本次采样计算实际区间净变化，缺基线时返回空。"""
+        row = self.connection.execute(
+            """
+            SELECT stars, created_at FROM repo_snapshots
+            WHERE repo_full_name = ? COLLATE NOCASE AND julianday(created_at) < julianday(?)
+            ORDER BY julianday(created_at) DESC LIMIT 1
+            """,
+            (name, end.isoformat()),
+        ).fetchone()
+        if not row:
+            return None
+        return dict(start=row["created_at"], end=end.isoformat(), net=stars - row["stars"])
 
     def star_growth(
         self,
@@ -1096,8 +1148,8 @@ class Database:
         baseline = next(
             (
                 row
-                for row in reversed(rows)
-                if date.fromisoformat(row["snapshot_date"]) <= cutoff
+                for row in rows
+                if date.fromisoformat(row["snapshot_date"]) == cutoff
             ),
             None,
         )
@@ -1227,6 +1279,14 @@ class Database:
             int(row["item_id"])
             for row in rows
         }
+
+    def last_recommended_at(self, item_id: int) -> str | None:
+        """按本地行号查询最近推荐时刻，判断新证据是否晚于上次推荐。"""
+        row = self.connection.execute(
+            "SELECT created_at FROM feedback WHERE item_id = ? AND action = 'recommended' "
+            "ORDER BY julianday(created_at) DESC LIMIT 1", (item_id,),
+        ).fetchone()
+        return row["created_at"] if row else None
 
     def has_recommendation_for_report(
         self,

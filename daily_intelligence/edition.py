@@ -28,21 +28,56 @@ BLOCKED = re.compile(r"bilibili|b23\.tv|B\s*站", re.I)
 
 
 def _project(item: dict, run: ReportRun) -> dict | None:
-    """按发布、推送或低星证据给仓库标注入选原因，无依据时排除。"""
+    """区分当期事件、补读和仅待核实的发现记录，保留各入口原始证据。"""
     meta = item["metadata"]
     release = meta.get("latest_release") or {}
     name = item.get("repo_full_name") or item["title"]
     facts = dict(title=name, url=item["url"], source="GitHub", summary=item["summary"],
                  stars=item["stars"], evidence_urls=[item["url"]])
-    for reason, value in (("近期发布", release.get("published_at")),
-                          ("近期推送", meta.get("pushed_at") or item["published_at"])):
-        stamp = _aware_time(value)
-        if stamp and run.now - timedelta(days=ACTIVE_DAYS) < stamp <= run.now:
-            if reason == "近期发布":
-                facts["version"] = release.get("tag")
-                if release.get("url"):
-                    facts["evidence_urls"].append(release["url"])
-            return dict(facts, reason=reason, published_at=value)
+    discoveries = meta.get("discoveries") or []
+    if discoveries:
+        facts.update(repo_id=item.get("external_id"), discoveries=discoveries,
+                     created_at=meta.get("created_at"), snapshot_change=meta.get("snapshot_change"),
+                     homepage=meta.get("homepage"), project_analysis=meta.get("project_analysis"))
+        for entry in discoveries:
+            if entry["url"] not in facts["evidence_urls"]:
+                facts["evidence_urls"].append(entry["url"])
+
+    start, end = run.project_cutoff, run.started_at
+    released = _aware_time(release.get("published_at"))
+    if released and start < released <= end:
+        if release.get("url"):
+            facts["evidence_urls"].append(release["url"])
+        return dict(facts, reason="近期发布", version=release.get("tag"), published_at=release["published_at"])
+    created = _aware_time(meta.get("created_at"))
+    if created and start < created <= end:
+        return dict(facts, reason="新建仓库", published_at=meta["created_at"])
+    for entry in discoveries:
+        observed = _aware_time(entry["discovered_at"])
+        if entry["route"] == "trending" and observed and start < observed <= end:
+            return dict(facts, reason="近期走红", basis="日榜观测", published_at=entry["discovered_at"])
+    change = meta.get("snapshot_change")
+    if change and change["net"] > 0:
+        baseline, observed = _aware_time(change["start"]), _aware_time(change["end"])
+        # 跨过上期截点的净变化无法证明本期内增长。
+        if baseline and observed and start <= baseline < observed <= end:
+            return dict(facts, reason="近期走红", basis="快照净增长", published_at=change["end"])
+
+    if discoveries:
+        # 七天搜索的近期推送不能把旧项目升级成本期首发。
+        if all(entry["route"] == "keyword" for entry in discoveries):
+            pushed = _aware_time(meta.get("pushed_at"))
+            if pushed and start < pushed <= end:
+                return dict(facts, reason="近期推送", published_at=meta["pushed_at"])
+        for stamp, reason in ((released, "此前发布"), (created, "此前创建")):
+            if stamp and end - timedelta(hours=READING_HOURS) < stamp <= start:
+                return dict(facts, reason=reason, published_at=stamp.isoformat(), is_supplement=True)
+        return dict(facts, reason="仅供核实", published_at=None, pool_only=True)
+
+    # 兼容升级前没有分路证据的旧记录。
+    pushed = _aware_time(meta.get("pushed_at") or item["published_at"])
+    if pushed and end - timedelta(days=ACTIVE_DAYS) < pushed <= end:
+        return dict(facts, reason="近期推送", published_at=pushed.isoformat())
     if item["stars"] is not None and 0 <= item["stars"] < LOW_STARS and item["summary"]:
         return dict(facts, reason="低星探索", published_at=None)
     return None
@@ -94,14 +129,16 @@ def _within_reading_window(
     run: ReportRun,
 ) -> bool:
     """校验精确时间或仅有日期的补读证据是否仍在 72 小时内。"""
+    end = run.started_at if run.cutoff else run.now
     if stamp is not None:
-        return run.now - timedelta(hours=READING_HOURS) < stamp <= run.now
+        return end - timedelta(hours=READING_HOURS) < stamp <= end
     original_day = _date_only(value)
-    today = run.now.astimezone(run.zone).date()
+    today = end.astimezone(run.zone).date()
     return original_day is not None and today - timedelta(days=2) <= original_day <= today
 
 
-def select_edition(engine: RecommendationEngine, run: ReportRun, status: dict) -> tuple[list, list]:
+def select_edition(engine: RecommendationEngine, run: ReportRun, status: dict,
+                   project_pool: list | None = None) -> tuple[list, list]:
     """分别评分后按仓库和事件去重，返回四栏事实及应写入推荐历史的行。"""
     sections = [[] for _ in SECTIONS]
     selected = []
@@ -112,6 +149,7 @@ def select_edition(engine: RecommendationEngine, run: ReportRun, status: dict) -
     events = set()
     candidates = []
     projects = {}
+    observed_ids = set()
 
     def eligible(row: dict) -> bool:
         """在画像打分和快照查询前跳过旧交接与无依据仓库。"""
@@ -119,6 +157,13 @@ def select_edition(engine: RecommendationEngine, run: ReportRun, status: dict) -
             return row["normalized_url"] in verified
         facts = _project(row, run)
         if facts is None:
+            return False
+        if project_pool is not None and any(
+            run.project_cutoff < _aware_time(entry["discovered_at"]) <= run.started_at
+            for entry in facts.get("discoveries", [])
+        ):
+            observed_ids.add(row["id"])
+        elif facts.get("pool_only"):
             return False
         projects[row["id"]] = facts
         return True
@@ -130,7 +175,15 @@ def select_edition(engine: RecommendationEngine, run: ReportRun, status: dict) -
                 continue
             if kind == "github":
                 facts = projects[row["id"]]
-                candidates.append((0, row, facts, {facts["title"].casefold()}))
+                if project_pool is not None and row["id"] in observed_ids:
+                    project_pool.append(facts)
+                if facts.get("pool_only") or not row.get("project_relevant", True):
+                    continue
+                if facts.get("discoveries") and not facts["summary"]:
+                    continue
+                section = 2 if facts.get("is_supplement") else 0
+                key = facts.get("repo_id") or facts["title"].casefold()
+                candidates.append((section, row, facts, {key}))
                 continue
             news = verified[row["normalized_url"]]
             # 编辑期间跨过窗口的稿件也不能冒充当天新闻。
@@ -147,14 +200,14 @@ def select_edition(engine: RecommendationEngine, run: ReportRun, status: dict) -
                 section = 2
             else:
                 earliest = min(source_times)
-                if earliest > run.now:
+                end = run.started_at if run.cutoff else run.now
+                if max(source_times) > end:
                     continue
-                age = run.now - earliest
-                if age > timedelta(hours=READING_HOURS):
-                    continue
+                since = run.cutoff or end - timedelta(hours=NEWS_WINDOW_HOURS)
                 section = 1
-                if age >= timedelta(hours=NEWS_WINDOW_HOURS):
-                    if news["url"] not in stats.get("reading_urls", []):
+                if earliest <= since:
+                    if (news["url"] not in stats.get("reading_urls", [])
+                            or earliest <= end - timedelta(hours=READING_HOURS)):
                         continue
                     section = 2
             release = RELEASE.search(news["url"])
@@ -169,7 +222,7 @@ def select_edition(engine: RecommendationEngine, run: ReportRun, status: dict) -
         ranked.append((index, origin in sources, row, facts, keys))
         sources.add(origin)
     for index, _, row, facts, keys in sorted(ranked, key=lambda entry: entry[:2]):
-        used = repositories if index == 0 else events
+        used = repositories if row["item_type"] == "github" else events
         if keys & used:
             used.update(keys)
             continue
@@ -193,6 +246,7 @@ STATUS = {
 def collection_state(run: ReportRun, paths, database) -> dict:
     """汇总当日采集结果，只向读者暴露失败类型。"""
     state = run.report_status(paths, database)
+    state["custom_window"] = run.cutoff is not None
     day = run.now.astimezone(run.zone).date()
     for source in ("github", "rss"):
         record = database.get_run(f"{source}:{day}")
@@ -219,7 +273,8 @@ def discovery(database, run: ReportRun) -> list:
         stamp = _aware_time(when)
         if not url or not stamp or BLOCKED.search(str(title) + url):
             continue
-        if run.now - timedelta(hours=READING_HOURS) < stamp <= run.now:
+        end = run.started_at if run.cutoff else run.now
+        if end - timedelta(hours=READING_HOURS) < stamp <= end:
             leads[normalize_url(url)] = dict(title=title, url=url, published_at=when)
     return sorted(leads.values(), key=lambda lead: _aware_time(lead["published_at"]), reverse=True)
 
@@ -229,7 +284,8 @@ def _digest(facts: dict) -> str:
     return sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
 
 
-def write_facts(directory: Path, sections: list, leads: list | None = None) -> Path:
+def write_facts(directory: Path, sections: list, leads: list | None = None,
+                project_pool: list | None = None) -> Path:
     """原子保存预选或最终事实，预选文件不占用投递资格。"""
     data = {name: [dict(facts, edit_id=_digest(facts)) for facts in group]
             for name, group in zip(SECTIONS, sections)}
@@ -237,6 +293,8 @@ def write_facts(directory: Path, sections: list, leads: list | None = None) -> P
     if leads is not None:
         target = "candidates.json"
         data["待核实"] = leads
+        if project_pool is not None:
+            data["GitHub 待选池"] = project_pool
     return _save_markdown(directory, directory / target, json.dumps(data, ensure_ascii=False, indent=2))
 
 
@@ -306,7 +364,7 @@ def render_edition(day, sections: list, status: dict, creator: dict, path: str |
             label = facts.get("source_name") or facts.get("reason") or facts.get("creator_name")
             info = [label]
             if index == 0:
-                info.append(facts.get("version"))
+                info.extend([facts.get("version"), facts.get("basis")])
             if stamp:
                 info.append(stamp.astimezone(BEIJING).strftime("%Y-%m-%d %H:%M 北京时间"))
             elif (original_day := _date_only(facts.get("published_at"))) is not None:
@@ -317,7 +375,8 @@ def render_edition(day, sections: list, status: dict, creator: dict, path: str |
             if index != 3:
                 lines.extend([paragraphs[_digest(facts)], ""])
     lines.extend(["## 本期收录与采集情况", ""])
-    for label, group in (("项目", projects), ("近 24 小时新闻", news)):
+    news_label = "本期新闻" if status.get("custom_window") else "近 24 小时新闻"
+    for label, group in (("项目", projects), (news_label, news)):
         gap = QUOTA - len(group)
         lines.append(f"- {label}收录 {len(group)} 条" + (f"，还缺 {gap} 条。" if gap else "。"))
     if reading:

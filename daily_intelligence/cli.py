@@ -51,6 +51,8 @@ from .report import (
 
 DEFAULT_SOURCES = {
     "github": {
+        "trending": True,
+        "new_repos": True,
         "per_page": 20,
         "include_releases": True,
         "include_readme": True,
@@ -175,6 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="采集 GitHub 仓库和最新 Release",
     )
     _add_runtime_overrides(github_parser)
+    github_parser.add_argument("--run-start", dest="report_run_start", help="日报固定截稿时刻（含时区）")
     github_parser.add_argument(
         "--no-releases",
         action="store_true",
@@ -323,8 +326,10 @@ def build_parser() -> argparse.ArgumentParser:
         dest="scheduled_for",
         help="定时场次的原计划时间（含时区，业务时区为 09:00）",
     )
+    for parser_with_window in (handoff_parser, report_parser):
+        parser_with_window.add_argument("--cutoff", help="上次成功投递的窗口终点（含时区）")
     report_parser.add_argument(
-        "--draft", "--luna-draft", dest="report_draft", action="store_true",
+        "--draft", "--luna-draft", "--dry-run", dest="report_draft", action="store_true",
         help="预选并导出待核实线索，不投递",
     )
     report_parser.add_argument(
@@ -481,6 +486,8 @@ def main(
     parser = build_parser()
     args = parser.parse_args(argv)
     report_start = getattr(args, "report_run_start", None)
+    if getattr(args, "cutoff", None) is not None and report_start is None:
+        parser.error("--cutoff 需要同一轮的 --run-start")
     if report_start is not None:
         if not args.data_dir or not args.timezone:
             parser.error("指定 --run-start 时需要显式指定 --data-dir 和 --timezone")
@@ -666,10 +673,9 @@ def _collect_github(
     args: argparse.Namespace,
 ) -> int:
     """执行一次 GitHub 采集并保存 Star 快照。"""
+    current = datetime.now(timezone_or_default(args.timezone))
+    current = ReportRun(args.report_run_start, args.timezone, current).started_at
     paths, database, _ = _runtime(args)
-    current = datetime.now(
-        timezone_or_default(args.timezone),
-    )
     logical_date = _run_date(
         args,
         now=current,
@@ -693,7 +699,11 @@ def _collect_github(
                 "未找到 GITHUB_TOKEN，使用匿名 GitHub API，配额较低。",
                 file=sys.stderr,
             )
-        items = GitHubCollector(client).collect(
+        collector = GitHubCollector(client)
+        items = collector.collect(
+            run_at=current,
+            trending=config.get("trending", True),
+            new_repos=config.get("new_repos", True),
             queries=_resolve_github_queries(
                 config.get("queries"),
                 logical_date,
@@ -702,35 +712,41 @@ def _collect_github(
             include_releases=not args.no_releases
             and bool(config.get("include_releases", True)),
             enrich_readme=bool(config.get("include_readme", True)),
-            readme_limit=int(config.get("readme_limit") or 15),
+            readme_limit=int(config.get("readme_limit", 15)),
         )
         snapshot_date = GitHubCollector.snapshot_date(
             args.timezone,
             now=current,
         )
         for item in items:
-            database.upsert_item(item)
-            if item.repo_full_name:
+            if item.repo_full_name and item.stars is not None:
+                item.metadata["snapshot_change"] = database.snapshot_change(
+                    item.repo_full_name, current, item.stars,
+                )
                 database.save_repo_snapshot(
                     item.repo_full_name,
                     snapshot_date,
-                    int(item.stars or 0),
+                    item.stars,
                     int(item.forks or 0),
+                    observed_at=current.isoformat(),
                 )
-        database.finish_run(
-            run_key,
-            "success",
-        )
-        print(f"GitHub 采集完成：{len(items)} 条")
-        return 0
+            database.upsert_item(item)
+        errors = [route for route in collector.stats.values() if route["error"]]
+        status = "partial" if errors else "success"
+        if not items and len(errors) == len(collector.stats):
+            status = "failed"
+        summary = json.dumps(dict(status=status, routes=collector.stats, merged=len(items)))
+        database.finish_run(run_key, status, summary if errors else None)
+        print(summary)
+        return int(status == "failed")
     except Exception as error:
         database.finish_run(
             run_key,
             "failed",
-            str(error),
+            type(error).__name__,
         )
         print(
-            f"GitHub 采集失败：{error}",
+            f"GitHub 采集失败：{type(error).__name__}",
             file=sys.stderr,
         )
         return 1
@@ -845,7 +861,7 @@ def _import_handoff(
     started = False
     try:
         report_run = (
-            ReportRun(args.report_run_start, args.timezone, current)
+            ReportRun(args.report_run_start, args.timezone, current, args.cutoff)
             if args.report_run_start is not None
             else None
         )
@@ -1036,7 +1052,10 @@ def _report(
             getattr(args, "report_run_start", None),
             args.timezone,
             window_end,
+            args.cutoff,
         )
+        if args.cutoff is None:
+            report_run.project_cutoff = report_store.previous_end() or report_run.project_cutoff
         # 计划场次确定报告日期；显式 RUN_START 仍校验为本次实际运行的时间。
         if (
             report_run.started is not None
@@ -1047,9 +1066,11 @@ def _report(
         collection_status = collection_state(report_run, paths, database)
         engine = RecommendationEngine(database, profile)
         directory = report_store.report_dir(paths) / report_date.isoformat()
-        sections, rendered_results = select_edition(engine, report_run, collection_status)
+        project_pool = [] if args.report_draft else None
+        sections, rendered_results = select_edition(engine, report_run, collection_status, project_pool)
         if getattr(args, "report_draft", False):
-            draft = write_facts(directory, sections, discovery(database, report_run))
+            draft = write_facts(directory, sections, discovery(database, report_run),
+                                project_pool)
             print(json.dumps({"ok": True, "draft_path": str(draft.resolve())}, ensure_ascii=False))
             return 0
 
@@ -1090,6 +1111,7 @@ def _report(
             "ok": True,
             "command": "report",
             "report_date": report_date.isoformat(),
+            "window_end": report_run.started_at.isoformat(),
             "report_path": str(report_path.resolve()),
         }
         payload.update(edition)

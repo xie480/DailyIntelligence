@@ -1,5 +1,7 @@
 {
   "github": {
+    "trending": true,
+    "new_repos": true,
     "per_page": 20,
     "include_releases": true,
     "include_readme": true,
