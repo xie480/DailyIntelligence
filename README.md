@@ -196,3 +196,7 @@ python -m unittest discover -s tests -v
 ```
 
 测试使用假 HTTP 响应、固定时间和临时 SQLite。真实 API 可用性、Hermes Cron、GPT DOTS 会话和 QQ 消息投递需在目标环境单独验收。
+
+## License
+
+The original project code and original documentation are licensed under the [MIT License](LICENSE). Third-party materials and trademarks are not relicensed; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

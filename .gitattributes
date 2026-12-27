@@ -1,0 +1,5 @@
+# Exclude demonstration screenshots and maintenance/task records from releases.
+assets/readme/** export-ignore
+docs/maintenance/daily-intelligence/* export-ignore
+docs/maintenance/daily-intelligence/2026-12-14-luna-email.md -export-ignore
+tasks/** export-ignore
