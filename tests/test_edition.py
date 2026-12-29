@@ -144,6 +144,51 @@ class EditionTests(unittest.TestCase):
 
         self.assertEqual(list(map(len, sections)), [0, 0, 0, 0])
 
+    def test_event_first_policy_rejects_routine_and_preserves_real_incidents(self):
+        """热点、隐私披露优先，例行更新、未分类与未核实事件不占名额。"""
+        self.status["collection_stats"]["news_policy"] = "event_first_v1"
+        for i in range(15):
+            self.add_news(f"Routine release {i}", news_kind="routine_update")
+        self.add_news("Unclassified old candidate")
+        for i in range(10):
+            self.add_news(f"Major capability {i}", news_kind="major_release")
+        disclosure = self.add_news("Desktop device privacy disclosure",
+                                   news_kind="security_incident",
+                                   source_name="Independent researcher")
+        duplicate = self.add_news("Independent coverage of the same disclosure",
+                                  news_kind="security_incident",
+                                  source_name="Technology press")
+        self.status["collection_stats"]["events"] = {
+            disclosure["url"]: "desktop-privacy-disclosure",
+            duplicate["url"]: "desktop-privacy-disclosure",
+        }
+        trend = self.add_news("Community breakout", news_kind="community_trend")
+        self.add_news("Unverified breach", news_kind="security_incident", source_verified=False)
+        sections, _ = select_edition(self.engine, self.run_info, self.status)
+        titles = {item["title"] for item in sections[1]}
+        self.assertEqual(len(sections[1]), 10)
+        self.assertEqual(len({disclosure["title"], duplicate["title"]} & titles), 1)
+        self.assertIn(trend["title"], titles)
+        self.assertTrue(all(item["news_kind"] in {"security_incident", "community_trend"}
+                            for item in sections[1][:2]))
+        self.assertNotIn("Unclassified old candidate", titles)
+        self.assertNotIn("Unverified breach", titles)
+        self.assertFalse(any(title.startswith("Routine release") for title in titles))
+
+    def test_event_first_does_not_fill_missing_news_or_change_project_pool(self):
+        """证据不足保留缺口，过期例行更新也不得进入补读。"""
+        self.status["collection_stats"]["news_policy"] = "event_first_v1"
+        self.add_news("Routine today", news_kind="routine_update")
+        old = self.add_news("Routine old", 45, news_kind="routine_update")
+        self.status["collection_stats"]["reading_urls"] = [old["url"]]
+        self.add_news("Important research", news_kind="research_breakthrough")
+        self.db.upsert_item(Item("github", "org/interesting", "https://github.com/org/interesting",
+                                 "GitHub", repo_full_name="org/interesting",
+                                 published_at=NOW.isoformat()))
+        sections, _ = select_edition(self.engine, self.run_info, self.status)
+        self.assertEqual(list(map(len, sections)), [1, 1, 0, 0])
+        self.assertEqual(sections[1][0]["title"], "Important research")
+
     def test_release_patch_grouping(self):
         """相邻碎补丁合并，人工核实不同事件后可单列。"""
         urls = []

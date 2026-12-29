@@ -35,6 +35,18 @@ SEARCH_STATUSES = frozenset(
 )
 MAX_HANDOFF_TEXT_LENGTH = 30000
 
+# 可选字段兼容原 schema 1.0；新采集端应明确分类并启用事件优先策略。
+NEWS_POLICY_EVENT_FIRST = "event_first_v1"
+NEWS_KIND_PRIORITY = {
+    "security_incident": 0,
+    "community_trend": 0,
+    "industry_event": 0,
+    "major_release": 1,
+    "research_breakthrough": 1,
+    "unspecified": 2,
+}
+NEWS_KINDS = frozenset((*NEWS_KIND_PRIORITY, "routine_update"))
+
 
 class HandoffValidationError(ValueError):
     """表示 Hermes 交接 JSON 缺少必需字段或包含不安全数据。"""
@@ -182,6 +194,7 @@ def news_items_from_handoff(
         metadata = {
             "section": category,
             "source_type": "hermes_web_search",
+            "news_kind": news["news_kind"],
             "search_status": status_map[category],
             "search_queries": query_map[category],
             "event_at": news.get("event_at"),
@@ -372,10 +385,18 @@ def _normalize_news(
             raise HandoffValidationError(
                 f"news[{index}] url 必须是 http/https"
             )
+        kind = raw.get("news_kind")
+        if kind is None:
+            kind = "unspecified"
+        if not isinstance(kind, str) or kind not in NEWS_KINDS:
+            raise HandoffValidationError(
+                f"news[{index}] news_kind 无效"
+            )
         result.append(
             {
                 "title": _bounded_text(raw.get("title"), "title"),
                 "category": category,
+                "news_kind": kind,
                 "source_name": _bounded_text(
                     raw.get("source_name"),
                     "source_name",

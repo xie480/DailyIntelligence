@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from .deduplication import normalize_url
+from .handoff import NEWS_KIND_PRIORITY, NEWS_POLICY_EVENT_FIRST
 from .report_state import ReportRun, NEWS_WINDOW_HOURS, READING_HOURS, _aware_time, _date_only
 from .recommendations import RecommendationEngine
 from .report import _save_markdown
@@ -143,8 +144,14 @@ def select_edition(engine: RecommendationEngine, run: ReportRun, status: dict,
     sections = [[] for _ in SECTIONS]
     selected = []
     stats = status.get("collection_stats", {})
-    verified = {normalize_url(n["url"]): n for n in status.get("news", [])
-                if n["category"] in {"ai", "agent"} and _verified_news_source(n)}
+    event_first = stats.get("news_policy") == NEWS_POLICY_EVENT_FIRST
+    verified = {
+        normalize_url(n["url"]): n for n in status.get("news", [])
+        if n["category"] in {"ai", "agent"}
+        and _verified_news_source(n)
+        and n.get("news_kind", "unspecified") in NEWS_KIND_PRIORITY
+        and not (event_first and n.get("news_kind", "unspecified") == "unspecified")
+    }
     repositories = set()
     events = set()
     candidates = []
@@ -218,10 +225,12 @@ def select_edition(engine: RecommendationEngine, run: ReportRun, status: dict,
     sources = set()
     ranked = []
     for index, row, facts, keys in candidates:
-        origin = (index, facts.get("source_name") or facts["title"].split("/")[0])
-        ranked.append((index, origin in sources, row, facts, keys))
+        # 只在正式新闻池实行事件优先；项目与补读原有顺序、配额不变。
+        priority = NEWS_KIND_PRIORITY[facts.get("news_kind", "unspecified")] if index == 1 else 0
+        origin = (index, priority, facts.get("source_name") or facts["title"].split("/")[0])
+        ranked.append((index, priority, origin in sources, row, facts, keys))
         sources.add(origin)
-    for index, _, row, facts, keys in sorted(ranked, key=lambda entry: entry[:2]):
+    for index, _, _, row, facts, keys in sorted(ranked, key=lambda entry: entry[:3]):
         used = repositories if row["item_type"] == "github" else events
         if keys & used:
             used.update(keys)

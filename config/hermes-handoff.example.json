@@ -10,12 +10,14 @@
   },
   "search_queries": {
     "ai": [
-      "official AI model product announcements last 24 hours",
-      "open source model inference multimodal research updates last 24 hours"
+      "AI privacy security incidents data collection disclosure community controversy last 24 hours",
+      "AI viral products adoption developer discussion Hacker News Reddit last 24 hours",
+      "major AI model launches and research breakthroughs official sources last 24 hours"
     ],
     "agent": [
-      "Agent framework MCP Skills announcements last 24 hours",
-      "Agent coding browser automation memory infrastructure updates last 24 hours"
+      "Agent privacy vulnerabilities outages account policy changes last 24 hours",
+      "Agent breakout projects developer community discussion last 24 hours",
+      "major Agent capabilities official launch last 24 hours"
     ],
     "software": [
       "developer tools IDE language framework releases last 24 hours",
@@ -41,7 +43,8 @@
       "source_verified": true,
       "evidence_urls": [
         "https://example.com/ai-release"
-      ]
+      ],
+      "news_kind": "major_release"
     },
     {
       "title": "Example MCP ecosystem update",
@@ -61,7 +64,8 @@
       "source_verified": true,
       "evidence_urls": [
         "https://example.com/mcp-update"
-      ]
+      ],
+      "news_kind": "industry_event"
     },
     {
       "title": "Example developer security bulletin",
@@ -81,7 +85,8 @@
       "source_verified": true,
       "evidence_urls": [
         "https://example.com/security-bulletin"
-      ]
+      ],
+      "news_kind": "security_incident"
     }
   ],
   "projects": [
@@ -105,6 +110,7 @@
   ],
   "collection_stats": {
     "example_only": true,
-    "note": "仅用于格式演示，不代表真实新闻或真实项目分析。"
+    "note": "仅用于格式演示，不代表真实新闻或真实项目分析。",
+    "news_policy": "event_first_v1"
   }
 }

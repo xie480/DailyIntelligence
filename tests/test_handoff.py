@@ -130,6 +130,24 @@ class HandoffTestCase(unittest.TestCase):
             ["https://example.com/model-release"],
         )
 
+    def test_news_kind_round_trip_and_legacy(self) -> None:
+        """事件分类跨文件和 SQLite metadata 保留，旧交接继续兼容。"""
+        source = self.root / "handoff.json"
+        payload = self._payload()
+        payload["news"][0]["news_kind"] = "security_incident"
+        payload["collection_stats"] = {"news_policy": "event_first_v1"}
+        write_handoff(source, payload)
+        loaded = load_handoff(source)
+        self.assertEqual(loaded["news"][0]["news_kind"], "security_incident")
+        self.assertEqual(loaded["collection_stats"]["news_policy"], "event_first_v1")
+        self.assertEqual(news_items_from_handoff(loaded)[0].metadata["news_kind"], "security_incident")
+        legacy = self._payload()
+        write_handoff(source, legacy)
+        self.assertEqual(load_handoff(source)["news"][0]["news_kind"], "unspecified")
+        payload["news"][0]["news_kind"] = "invented_kind"
+        with self.assertRaises(HandoffValidationError):
+            write_handoff(source, payload)
+
     def test_handoff_import_deduplicates_news_and_applies_project_analysis(self) -> None:
         """导入应合并新闻来源并把项目分析写入已有仓库。"""
         self.database.upsert_item(
