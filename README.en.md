@@ -1,7 +1,7 @@
 <div align="center">
   <img src="skills/daily-intelligence-gpt-dots/assets/icon.png" alt="Daily Intelligence icon" width="128">
-  <h1>Daily Intelligence · GPT DOTS</h1>
-  <p><a href="README.md">简体中文</a> | <strong>English</strong></p>
+  <h1 align="center">Daily Intelligence · GPT DOTS</h1>
+  <p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
   <p><code>daily-intelligence-gpt-dots</code></p>
   <p>A personal technical intelligence workflow for GPT DOTS and Hermes</p>
   <p>

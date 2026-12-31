@@ -1,8 +1,8 @@
 <div align="center">
   <img src="skills/daily-intelligence-gpt-dots/assets/icon.png" alt="Daily Intelligence 图标" width="128">
-  <h1>Daily Intelligence · GPT DOTS</h1>
+  <h1 align="center">Daily Intelligence · GPT DOTS</h1>
 
-<p align="center"><strong>简体中文</strong> | <a href="README.en.md">English</a></p>
+  <p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p><code>daily-intelligence-gpt-dots</code></p>
   <p>面向 GPT DOTS 与 Hermes 的个人技术情报流程</p>
   <p>
